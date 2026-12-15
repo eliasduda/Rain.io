@@ -17,13 +17,16 @@ rain-io/
 
 | | |
 |---|---|
-| **Steer** | Mouse (the drop heads toward the cursor, up to about 60° from straight down), **A/D** or **←/→**, or touch |
+| **Goal** | Gather the most water. The leaderboard ranks drops by how much water they hold right now; your best is saved in the browser. |
+| **Steer** | Mouse (the drop heads toward the cursor, up to about 60° from straight down). Pressing **A/D** or **←/→** takes over at once; really moving the mouse takes it back. |
+| **Phones** | Hold the phone upright and **tilt it left or right** to steer (full steering at about 27°, a small dead zone keeps you straight). **Tap anywhere to dash.** Tilt needs an https address (like the Render one); without it, or if the phone has no sensor, you steer by dragging and a quick tap still dashes. The game goes fullscreen when you press Fall. |
+| **Vibration** | On Android, short vibrations tick when you swallow water (longer for bigger drops), now and then during a shower, on a dash, when you absorb someone, on thunder and when you die. Switch it off in the menu. iPhones don't let websites vibrate. |
 | **Running** | Drops move stick-slip like real ones (tuned against real footage). Swallowing water lets you break loose and run for 0.3–2.2 s at near-constant speed, then you brake within a few tenths of a second. **Size is speed**: small drops nearly stop between gulps, while heavy drops beat the glass's grip and keep sliding (crawl 13 at 8 water, about 66 at 100, about 126 at 200). Paths wander slightly left and right on their own. |
 | **Trails** | Every running drop leaves a wet rivulet that dries in 20 s. Touch **someone else's** trail and your drop locks into the groove: it follows the trail's bends by itself, glides even when out of water, runs 60 % faster and loses up to half as much water. To leave, steer clearly away from the trail's direction for about a third of a second. The HUD shows 💨 while you ride one. |
 | **Runners** | Every few seconds a small drop breaks loose somewhere near you, runs down drawing a fresh trail, and stops at its end as water you can collect. Every trail has a drop at its end: players who evaporate or leave also leave one behind. |
 | **Water** | You constantly leak water, more while moving fast, and big drops leak much faster. Below 8 you evaporate. |
 | **Droplet sizes** | Water on the glass ranges from tiny beads to puddles of 30. Every droplet you touch is swallowed, and you get exactly its water, so big ones are worth a lot and tiny ones a little. Uncollected droplets evaporate after 50–110 s. |
-| **Dash** | **Shift** or **Space** (a ⚡ button on touch screens). A burst of speed that costs 7 % of your water instantly and drains faster while it lasts (0.7 s). 4 s cooldown. |
+| **Dash** | **Right-click**, **Shift** or **Space**; on phones, tap the screen. A burst of speed that costs 7 % of your water instantly and drains faster while it lasts (0.7 s). 4 s cooldown. |
 | **Beads** | 35 % of the water you lose stays behind as small beads along your rivulet that anyone following you can pick up. They dry after 9 s. |
 | **Absorbing** | You must be at least 15 % bigger than another player and get 60 % of their water. Green drops are edible, red drops are dangerous. You get 5 s of spawn protection and always spawn away from big drops. |
 | **Showers** | Every 9 to 18 s a shower starts somewhere and drops around 450 fresh droplets. Arrows and the minimap point to it. About 1100 droplets also condense across the glass, plus 55 per player, always filling the emptiest spots first. |

@@ -620,7 +620,7 @@
 
     leader() {
       let best = null;
-      for (const p of this.game.players.values()) if (!p.npc && (!best || p.spawnT < best.spawnT)) best = p;
+      for (const p of this.game.players.values()) if (!p.npc && (!best || p.m > best.m)) best = p;
       return best;
     }
 
@@ -679,7 +679,7 @@
 
     sendBoard() {
       const g = this.game;
-      const l = [...g.players.values()].filter(p => !p.npc).sort((a, b) => a.spawnT - b.spawnT).slice(0, 10)
+      const l = [...g.players.values()].filter(p => !p.npc).sort((a, b) => b.m - a.m).slice(0, 10)
         .map(p => [p.id, Math.floor(g.t - p.spawnT), Math.round(p.m), Math.round(p.x), Math.round(p.y)]);
       const rains = g.rains.map(r => [r.id, Math.round(r.x), Math.round(r.y), Math.round(r.r), r1(r.start), r1(r.end)]);
       this.broadcast({ t: 'lb', l, rains, online: this.onlineCount(), n: g.realCount, st: r3(g.t) });

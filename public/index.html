@@ -52,7 +52,7 @@
     border: 1px solid var(--line); background: var(--glass); color: #ffd36b; font-size: 30px; pointer-events: auto; display: none;
     backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); opacity: .45; touch-action: none; }
   #dashBtn.ready { opacity: 1; box-shadow: 0 0 22px rgba(255, 211, 107, .35); }
-  @media (pointer: coarse) { #dashBtn { display: block; } }
+
   #feed { position: absolute; left: 16px; bottom: 16px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
   #feed div { padding: 4px 10px; border-radius: 10px; background: rgba(10,16,28,.45); transition: opacity 1s; }
   #banner { position: absolute; left: 50%; top: 18px; transform: translateX(-50%); padding: 8px 18px; font-size: 15px; font-weight: 600;
@@ -77,6 +77,13 @@
   button.big { margin-top: 12px; width: 100%; padding: 13px; font-size: 18px; font-weight: 700; border: none; border-radius: 12px; cursor: pointer; color: #04202e;
     background: linear-gradient(180deg, #9ee6ff, #45b4f0); box-shadow: 0 6px 22px rgba(69,180,240,.35); font-family: inherit; }
   button.big:hover { filter: brightness(1.08); }
+  #phoneOpts { display: none; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--dim); }
+  @media (pointer: coarse) { #phoneOpts { display: flex; } }
+  #phoneOpts span { margin-right: auto; }
+  #phoneOpts button { border: 1px solid var(--line); background: rgba(0,0,0,.22); color: var(--txt); border-radius: 10px; padding: 7px 10px;
+    font: inherit; font-size: 13px; cursor: pointer; opacity: .55; }
+  #phoneOpts button.on { border-color: var(--acc); background: rgba(127, 216, 255, .18); opacity: 1; }
+  #tiltNote { font-size: 11.5px; color: var(--dim); margin-top: 4px; text-align: right; min-height: 0; }
   #scenery { display: flex; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--dim); }
   #scenery span { margin-right: auto; }
   #scenery button { border: 1px solid var(--line); background: rgba(0,0,0,.22); color: var(--txt); border-radius: 10px; padding: 7px 10px;
@@ -116,15 +123,15 @@
 
 <div id="hud">
   <div id="stats" class="panel">
-    <div id="timer">0:00<small>alive</small></div>
+    <div id="timer">30<small>water</small></div>
     <div id="water"><div id="waterFill"></div></div>
-    <div id="waterTxt">💧 30 water</div>
+    <div id="waterTxt">⏱ 0:00 alive</div>
     <div id="dash"><div id="dashFill"></div></div>
     <div id="dashTxt">⚡ Dash ready – Shift</div>
     <div id="slip">💨 Riding a trail – faster</div>
   </div>
   <button id="dashBtn" title="Dash">⚡</button>
-  <div id="board" class="panel"><h3>Longest alive</h3><ol id="lb"></ol><div class="online" id="onlineTxt"></div></div>
+  <div id="board" class="panel"><h3>Most water</h3><ol id="lb"></ol><div class="online" id="onlineTxt"></div></div>
   <div id="feed"></div>
   <div id="banner" class="panel"></div>
   <canvas id="mini" class="panel"></canvas>
@@ -134,13 +141,16 @@
 <div id="menu" class="overlay">
   <div class="card panel">
     <h1><span>💧</span>Rain.io</h1>
-    <div class="tag">You are a raindrop running down an endless window.<br>Collect water. Absorb smaller drops. Don't dry out.</div>
+    <div class="tag">You are a raindrop running down an endless window.<br>Gather the most water. Absorb smaller drops. Don't dry out.</div>
     <input id="name" maxlength="16" placeholder="Your drop's name" autocomplete="off" spellcheck="false">
     <button id="play" class="big">Fall</button>
+    <div id="phoneOpts"><span>Phone</span><button id="tiltBtn">📱 Tilt to steer</button><button id="vibeBtn">💧 Vibration</button></div>
+    <div id="tiltNote"></div>
     <div id="scenery"><span>Scenery</span><button data-t="forest">🌲 Rainy forest</button><button data-t="city">🌃 Night city</button></div>
     <div class="help">
-      <b>Steer</b> with the mouse (or A / D, ← / →, or touch).<br>
-      <b>Dash</b> with Shift (or Space): a burst of speed that costs water, then a 4 s cooldown.<br>
+      <b>Goal:</b> gather as much water as you can – the board ranks drops by water.<br>
+      <b>Steer</b> with the mouse, or A / D, ← / →. On a phone: tilt it left and right.<br>
+      <b>Dash</b> with right-click, Shift or Space – on a phone, tap the screen. A burst of speed that costs water, then a 4 s cooldown.<br>
       <b>Water</b> makes you surge forward; without it you stick to the glass. You keep leaking – run dry and you evaporate.<br>
       <b>Trails</b> – slip into the thin wet line another drop left and you glide faster on less water.<br>
       <b>Green</b> drops are smaller – absorb them. <b>Red</b> drops are bigger – flee.<br>
@@ -155,9 +165,9 @@
     <div id="deadTitle">You evaporated</div>
     <div id="deadSub"></div>
     <div class="deadStats">
+      <div><b id="dPeak">0</b><span>most water</span></div>
+      <div><b id="dBest">0</b><span>your best</span></div>
       <div><b id="dTime">0:00</b><span>survived</span></div>
-      <div><b id="dBest">0:00</b><span>your best</span></div>
-      <div><b id="dPeak">0</b><span>peak water</span></div>
       <div><b id="dKills">0</b><span>drops absorbed</span></div>
     </div>
     <div class="newbest" id="newBest"></div>

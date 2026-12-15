@@ -141,7 +141,7 @@
         break;
       case 'k':
         S.kills.set(m.v, m.k);
-        if (m.k === S.meId && S.alive) Sound.gulp();
+        if (m.k === S.meId && S.alive) { Sound.gulp(); Haptics.buzz([18, 35, 30]); }
         addFeed(m.kn ? `<b>${esc(m.kn)}</b> absorbed <b>${esc(m.vn)}</b>` : `<b>${esc(m.vn)}</b> evaporated`);
         break;
       case 'dead': onDead(m); break;
@@ -168,7 +168,7 @@
       S.pellets.delete(id);
       if (by > 0) {
         S.fx.push({ k: 'abs', x: p.x, y: p.y, r: p.r, to: by, t0: t, dur: 0.16 });
-        if (by === S.meId) Sound.plip(p.m);
+        if (by === S.meId) { Sound.plip(p.m); Haptics.drop(p.m); }
       } else if (by === 0) S.fx.push({ k: 'fade', x: p.x, y: p.y, r: p.r, t0: t, dur: 0.5 });
     }
     for (const [id, x, y, m, kind, age] of s.a) {
@@ -217,14 +217,46 @@
   }
 
   // ------------------------------------------------------------------ input
-  const input = { mode: 'mouse', mx: innerWidth / 2, my: innerHeight, left: false, right: false, steer: 0, lastSent: 9, lastSendT: 0 };
-  addEventListener('pointermove', e => { input.mx = e.clientX; input.my = e.clientY; input.mode = 'mouse'; });
-  addEventListener('pointerdown', e => { if (e.target === uiCanvas || e.target === glCanvas || e.target === document.body) { input.mx = e.clientX; input.my = e.clientY; input.mode = 'mouse'; } });
+  // mouse steers, right-click dashes; A/D or arrows take over at once (until the mouse really moves);
+  // on phones: tilt steers and a tap dashes – without tilt, dragging steers and a quick tap still dashes
+  const input = { mode: 'mouse', mx: innerWidth / 2, my: innerHeight, left: false, right: false, steer: 0, lastSent: 9, lastSendT: 0,
+    moved: 0, touch: null };
+  const onGame = e => e.target === uiCanvas || e.target === glCanvas || e.target === document.body;
+  addEventListener('pointermove', e => {
+    if (e.pointerType === 'touch') {
+      if (input.touch && e.pointerId === input.touch.id) {
+        input.touch.dist = Math.max(input.touch.dist, Math.hypot(e.clientX - input.touch.x, e.clientY - input.touch.y));
+        if (!tilt.active()) { input.mx = e.clientX; input.my = e.clientY; input.mode = 'touch'; }
+      }
+      return;
+    }
+    if (input.mode === 'keys') {                       // a nudge of the mouse must not steal control back
+      input.moved += Math.hypot(e.movementX || 0, e.movementY || 0);
+      if (input.moved < 30) return;
+    }
+    input.mx = e.clientX; input.my = e.clientY; input.mode = 'mouse';
+  });
+  addEventListener('pointerdown', e => {
+    if (!onGame(e)) return;
+    if (e.pointerType === 'touch') {
+      input.touch = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), dist: 0 };
+      if (tilt.active()) dash();                       // tilting steers, so every tap is a dash
+      else { input.mx = e.clientX; input.my = e.clientY; input.mode = 'touch'; }
+      return;
+    }
+    if (e.button === 2) { e.preventDefault(); dash(); }
+  });
+  addEventListener('pointerup', e => {
+    if (e.pointerType !== 'touch' || !input.touch || e.pointerId !== input.touch.id) return;
+    const t = input.touch; input.touch = null;
+    if (!tilt.active() && performance.now() - t.t < 260 && t.dist < 14) dash();   // quick tap = dash
+  });
+  addEventListener('contextmenu', e => { if (onGame(e)) e.preventDefault(); });
   addEventListener('keydown', e => {
     if (e.target.tagName === 'INPUT' && e.key !== 'Enter') return;
     const k = e.key.toLowerCase();
-    if (k === 'a' || k === 'arrowleft') { input.left = true; input.mode = 'keys'; }
-    if (k === 'd' || k === 'arrowright') { input.right = true; input.mode = 'keys'; }
+    if (k === 'a' || k === 'arrowleft') { input.left = true; input.mode = 'keys'; input.moved = 0; }
+    if (k === 'd' || k === 'arrowright') { input.right = true; input.mode = 'keys'; input.moved = 0; }
     if (k === 'm' && e.target.tagName !== 'INPUT') Sound.toggle();
     if ((k === 'shift' || k === ' ') && e.target.tagName !== 'INPUT') { e.preventDefault(); dash(); }
     if (k === 'enter') {
@@ -243,12 +275,79 @@
     if (!session || !S.alive || dashLeft() > 0.05) return;
     session.send({ t: 'dash' });
     Sound.whoosh();
+    Haptics.buzz(14);
   }
-  $('dashBtn').addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); dash(); });
+
+  // ------------------------------------------------------------------ tilt steering (phones, portrait)
+  const isTouch = matchMedia('(pointer: coarse)').matches;
+  const tilt = {
+    on: isTouch && store.get('rainio.tilt') !== '0', seen: false, raw: 0, steer: 0,
+    active() { return this.on && this.seen; },
+    listen() {
+      if (this.listening) return;
+      this.listening = true;
+      addEventListener('deviceorientation', e => {
+        if (e.gamma == null) return;
+        this.seen = true;
+        const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+        // portrait: gamma is the left/right tilt; (landscape just in case: beta)
+        this.raw = ang === 90 ? e.beta : (ang === 270 || ang === -90) ? -e.beta : ang === 180 ? -e.gamma : e.gamma;
+      });
+    },
+    /** Ask for sensor access (iOS needs this inside a tap) and start listening. */
+    async enable() {
+      try {
+        if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+          if (await DeviceOrientationEvent.requestPermission() !== 'granted') this.denied = true;
+        }
+      } catch (_) { /* not inside a gesture, or denied */ }
+      this.listen();
+      // no sensor data shortly after starting → keep steering by touch and say why
+      setTimeout(() => { if (this.on && !this.seen) { this.missing = true; updatePhoneOpts(); } }, 1500);
+    },
+    update(dt) {
+      // ±28° of tilt is full steering, with a small dead zone so a steady hand runs straight
+      let g = this.raw, dead = 2.5;
+      g = Math.abs(g) < dead ? 0 : (g - Math.sign(g) * dead);
+      const target = Math.max(-1, Math.min(1, g / 25));
+      this.steer += (target - this.steer) * (1 - Math.exp(-dt * 14));
+    }
+  };
+
+  // ------------------------------------------------------------------ haptics: tiny raindrop ticks
+  // The web vibration API only sets durations, not strength, but very short pulses on a good
+  // linear motor feel like a drop tapping the phone. (Android browsers; iPhones ignore it.)
+  const Haptics = {
+    ok: typeof navigator.vibrate === 'function', on: store.get('rainio.vibe') !== '0', last: 0,
+    buzz(p) {
+      if (!this.ok || !this.on || document.hidden) return;
+      const now = performance.now();
+      if (typeof p === 'number' && now - this.last < 40) return;
+      this.last = now;
+      try { navigator.vibrate(p); } catch (_) {}
+    },
+    drop(m) { this.buzz(Math.round(Math.max(6, Math.min(22, 5 + m * 0.6)))); }
+  };
+
+  function updatePhoneOpts() {
+    $('tiltBtn').classList.toggle('on', tilt.on);
+    $('vibeBtn').classList.toggle('on', Haptics.on && Haptics.ok);
+    $('vibeBtn').style.display = Haptics.ok ? '' : 'none';
+    $('tiltNote').textContent = !tilt.on || tilt.seen ? ''
+      : !window.isSecureContext ? 'Tilt needs an https address – steering by touch here.'
+      : tilt.denied ? 'Motion access was blocked – steering by touch.'
+      : tilt.missing ? 'No tilt sensor found – steering by touch.' : '';
+  }
+  $('tiltBtn').onclick = () => { tilt.on = !tilt.on; store.set('rainio.tilt', tilt.on ? '1' : '0'); if (tilt.on) tilt.enable(); updatePhoneOpts(); };
+  $('vibeBtn').onclick = () => { Haptics.on = !Haptics.on; store.set('rainio.vibe', Haptics.on ? '1' : '0'); updatePhoneOpts(); Haptics.buzz(12); };
+  updatePhoneOpts();
+  if (tilt.on) tilt.listen();
+
 
   function computeSteer(me, sx, sy) {
     const MA = S.cfg.MAX_ANGLE;
     if (input.mode === 'keys') return (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    if (tilt.active()) return tilt.steer;
     const dx = input.mx - sx, dy = input.my - sy;
     if (Math.abs(dx) < 4 && dy > -4) return 0;
     let ang = dy <= 2 ? Math.sign(dx) * MA : Math.atan2(dx, dy);
@@ -272,6 +371,12 @@
   function play() {
     if (!session) return;
     Sound.init();
+    if (tilt.on) tilt.enable();
+    if (isTouch && document.documentElement.requestFullscreen && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen({ navigationUI: 'hide' })
+        .then(() => screen.orientation && screen.orientation.lock && screen.orientation.lock('portrait').catch(() => {}))
+        .catch(() => {});
+    }
     const name = $('name').value.trim();
     store.set('rainio.name', name);
     session.send({ t: 'join', name });
@@ -284,16 +389,17 @@
   function onDead(m) {
     S.alive = false; S.meId = 0;
     Sound.death();
-    const best = Math.max(+store.get('rainio.best') || 0, 0);
-    const isBest = m.time > best;
-    if (isBest) store.set('rainio.best', m.time);
+    Haptics.buzz([35, 60, 90]);
+    const best = Math.max(+store.get('rainio.bestWater') || 0, 0);
+    const isBest = m.peak > best;
+    if (isBest) store.set('rainio.bestWater', m.peak);
     $('deadTitle').textContent = m.by ? 'Absorbed!' : 'You evaporated';
     $('deadSub').textContent = m.by ? `${m.by} swallowed your drop.` : 'Your drop ran dry on the glass.';
     $('dTime').textContent = fmtTime(m.time);
-    $('dBest').textContent = fmtTime(Math.max(best, m.time));
+    $('dBest').textContent = Math.max(best, m.peak);
     $('dPeak').textContent = m.peak;
     $('dKills').textContent = m.kills;
-    $('newBest').textContent = isBest && m.time > 5 ? '★ New personal best!' : '';
+    $('newBest').textContent = isBest && m.peak > S.cfg.START_MASS ? '★ New personal best!' : '';
     setTimeout(() => { if (!S.alive) $('dead').classList.remove('hidden'); }, 900);
   }
 
@@ -304,8 +410,8 @@
 
   function updateBoard() {
     const ext = S.lbAt ? (performance.now() - S.lbAt) / 1000 : 0;
-    $('lb').innerHTML = S.lb.map(([id, secs]) =>
-      `<li class="${id === S.meId ? 'me' : ''}"><span class="n">${esc(nameOf(id))}</span><span class="v">${fmtTime(secs + ext)}</span></li>`).join('');
+    $('lb').innerHTML = S.lb.map(([id, , m]) =>
+      `<li class="${id === S.meId ? 'me' : ''}"><span class="n">${esc(nameOf(id))}</span><span class="v">💧 ${m}</span></li>`).join('');
     $('onlineTxt').textContent = session && session.local ? 'offline practice · bots' : `${S.online} online` + (S.rtt ? ` · ${Math.round(S.rtt)} ms` : '');
   }
 
@@ -335,19 +441,19 @@
 
   function updateHud(me) {
     if (!S.alive) return;
-    $('timer').innerHTML = fmtTime((performance.now() - S.joinedAt) / 1000) + '<small>alive</small>';
     if (me) {
+      $('timer').innerHTML = Math.round(me.m) + '<small>water</small>';
       S.myMass = me.m;
       const min = S.cfg.MIN_MASS;
       const pct = Math.max(0, Math.min(1, Math.log(me.m / min) / Math.log(400 / min)));
       $('waterFill').style.width = (pct * 100).toFixed(1) + '%';
       $('water').classList.toggle('low', me.m < min * 1.6);
-      $('waterTxt').textContent = `💧 ${Math.round(me.m)} water` + (me.m < min * 1.6 ? ' – drying out!' : '');
+      const rank = S.lb.findIndex(e => e[0] === S.meId);
+      $('waterTxt').textContent = me.m < min * 1.6 ? '💧 drying out!' : `⏱ ${fmtTime((performance.now() - S.joinedAt) / 1000)} alive` + (rank >= 0 ? ` · #${rank + 1}` : '');
       const left = dashLeft(), cd = S.cfg.DASH_COOLDOWN || 4;
       $('dashFill').style.width = ((1 - left / cd) * 100).toFixed(1) + '%';
       $('dash').classList.toggle('ready', left <= 0.05);
-      $('dashTxt').textContent = left <= 0.05 ? '⚡ Dash ready – Shift' : `⚡ Dash in ${left.toFixed(1)} s`;
-      $('dashBtn').classList.toggle('ready', left <= 0.05);
+      $('dashTxt').textContent = left <= 0.05 ? (isTouch ? '⚡ Dash ready – tap' : '⚡ Dash ready – right-click') : `⚡ Dash in ${left.toFixed(1)} s`;
       $('slip').classList.toggle('on', !!me.slip);
     }
   }
@@ -683,7 +789,10 @@
       nextLightning -= dt;
       if (nextLightning <= 0) { flash = 1; nextLightning = 5 + Math.random() * 10; thunderAt = now + 0.4 + Math.random(); setTimeout(() => { flash = Math.max(flash, 0.7); }, 140); }
     }
-    if (thunderAt && now >= thunderAt) { thunderAt = 0; Sound.thunder(); }
+    if (thunderAt && now >= thunderAt) { thunderAt = 0; Sound.thunder(); Haptics.buzz([25, 45, 40, 60, 20]); }
+    // in a shower, the odd raindrop ticks against the phone
+    if (S.alive && rainLevel > 0.2 && Math.random() < dt * 2.2 * rainLevel) Haptics.buzz(Math.random() < 0.7 ? 5 : 8);
+    tilt.update(dt);
     flash *= Math.exp(-dt * 7);
 
     // ---- blobs ----
@@ -834,5 +943,5 @@
 
   connect();
   requestAnimationFrame(frame);
-  window.__rain = { get sound() { return Sound; }, S, cam, renderer, frame: () => frame(performance.now()), play, get session() { return session; } }; // handy for debugging in the console
+  window.__rain = { tilt, input, get sound() { return Sound; }, S, cam, renderer, frame: () => frame(performance.now()), play, get session() { return session; } }; // handy for debugging in the console
 })();
