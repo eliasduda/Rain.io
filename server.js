@@ -23,7 +23,8 @@ const PUBLIC = path.join(__dirname, 'public');
 const ALLOWED = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json'
+  '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
+  '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav'
 };
 
 const server = http.createServer((req, res) => {
@@ -35,7 +36,9 @@ const server = http.createServer((req, res) => {
   if (!full.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
   fs.readFile(full, (err, data) => {
     if (err) { res.writeHead(404); return res.end('not found'); }
-    res.writeHead(200, { 'content-type': MIME[path.extname(full)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    const ext = path.extname(full);
+    // big media files rarely change: let browsers keep them for a day instead of re-checking every load
+    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': /^\.(mp3|ogg|wav)$/.test(ext) ? 'public, max-age=86400' : 'no-cache' });
     res.end(data);
   });
 });

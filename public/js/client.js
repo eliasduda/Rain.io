@@ -258,6 +258,7 @@
     if (k === 'a' || k === 'arrowleft') { input.left = true; input.mode = 'keys'; input.moved = 0; }
     if (k === 'd' || k === 'arrowright') { input.right = true; input.mode = 'keys'; input.moved = 0; }
     if (k === 'm' && e.target.tagName !== 'INPUT') Sound.toggle();
+    if (k === 'n' && e.target.tagName !== 'INPUT') Sound.toggleMusic();
     if ((k === 'shift' || k === ' ') && e.target.tagName !== 'INPUT') { e.preventDefault(); dash(); }
     if (k === 'enter') {
       if (!$('menu').classList.contains('hidden')) play();
@@ -320,7 +321,7 @@
   const Haptics = {
     ok: typeof navigator.vibrate === 'function', on: store.get('rainio.vibe') !== '0', last: 0,
     buzz(p) {
-      if (!this.ok || !this.on || document.hidden) return;
+      if (!this.ok || !this.on || document.hidden || (navigator.userActivation && !navigator.userActivation.hasBeenActive)) return;
       const now = performance.now();
       if (typeof p === 'number' && now - this.last < 40) return;
       this.last = now;
@@ -368,6 +369,8 @@
   $('play').onclick = play;
   $('again').onclick = play;
   $('mute').onclick = () => Sound.toggle();
+  $('musicBtn').onclick = () => Sound.toggleMusic();
+  $('musicBtn').classList.toggle('off', store.get('rainio.music') === '0');
   function play() {
     if (!session) return;
     Sound.init();
@@ -458,9 +461,44 @@
     }
   }
 
-  // ------------------------------------------------------------------ sound (tiny procedural synth)
+  // ------------------------------------------------------------------ sound
+  // background: a recorded rain loop (public/audio/rain.mp3); gameplay: tiny synthesized cues
+  const getFile = url => fetch(url).then(r => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+  const rainFile = getFile('audio/rain.mp3'), musicFile = getFile('audio/music.mp3');   // start downloading right away
+  /** A short synthetic room echo, so the music sounds like it bounces around the next room. */
+  function roomImpulse(ctx, secs) {
+    const sr = ctx.sampleRate, n = Math.floor(sr * secs), b = ctx.createBuffer(2, n, sr);
+    for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3); }
+    return b;
+  }
+  /** Bakes a crossfade of the file's end into its start so the loop has no seam or gap,
+   *  and evens out the level so any recording sits at the same background loudness. */
+  function seamlessLoop(ctx, raw, fade, targetRms = 0.09) {
+    const sr = raw.sampleRate, F = Math.min(Math.floor(fade * sr), Math.floor(raw.length / 3));
+    const trim = Math.floor(0.05 * sr);                      // skip mp3 encoder padding at both ends
+    const L = raw.length - 2 * trim - F;
+    const out = ctx.createBuffer(raw.numberOfChannels, L, sr);
+    for (let ch = 0; ch < raw.numberOfChannels; ch++) {
+      const a = raw.getChannelData(ch), o = out.getChannelData(ch);
+      for (let i = 0; i < L; i++) o[i] = a[trim + i];
+      for (let i = 0; i < F; i++) {                          // equal-power crossfade: tail fades out over the head
+        const x = i / F;
+        o[i] = a[trim + i] * Math.sin(x * Math.PI / 2) + a[trim + L + i] * Math.cos(x * Math.PI / 2);
+      }
+    }
+    let sum = 0, peak = 0, n = 0;
+    for (let ch = 0; ch < out.numberOfChannels; ch++) {
+      const o = out.getChannelData(ch);
+      for (let i = 0; i < L; i += 4) { sum += o[i] * o[i]; n++; peak = Math.max(peak, Math.abs(o[i])); }
+    }
+    const k = Math.min(targetRms / Math.max(1e-6, Math.sqrt(sum / n)), 0.95 / Math.max(1e-6, peak));
+    for (let ch = 0; ch < out.numberOfChannels; ch++) { const o = out.getChannelData(ch); for (let i = 0; i < L; i++) o[i] *= k; }
+    out.gain = k;
+    return out;
+  }
   const Sound = {
-    ctx: null, master: null, rainGain: null, muted: store.get('rainio.muted') === '1', lastPlip: 0,
+    ctx: null, master: null, bedGain: null, muted: store.get('rainio.muted') === '1', musicOn: store.get('rainio.music') !== '0', lastPlip: 0,
+    MUSIC_VOL: 0.1,
     init() {
       if (this.ctx) { this.ctx.resume(); return; }
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -470,43 +508,40 @@
       const len = ctx.sampleRate * 2, buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
       this.noise = buf;
-      // --- rain against the window: a soft wash, a light hiss, and lots of little taps on the glass ---
-      const sr = ctx.sampleRate, blen = sr * 4, brown = ctx.createBuffer(2, blen, sr);
-      for (let ch = 0; ch < 2; ch++) {
-        const b = brown.getChannelData(ch); let v = 0;
-        for (let i = 0; i < blen; i++) { v = (v + 0.02 * (Math.random() * 2 - 1)) / 1.02; b[i] = v * 3.5; }
-      }
-      const wash = ctx.createBufferSource(); wash.buffer = brown; wash.loop = true;
-      const washLp = ctx.createBiquadFilter(); washLp.type = 'lowpass'; washLp.frequency.value = 650;
-      this.washGain = ctx.createGain(); this.washGain.gain.value = 0.05;
-      wash.connect(washLp); washLp.connect(this.washGain); this.washGain.connect(this.master); wash.start();
-      const hiss = ctx.createBufferSource(); hiss.buffer = buf; hiss.loop = true;
-      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 2600;
-      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 7500;
-      this.rainGain = ctx.createGain(); this.rainGain.gain.value = 0.01;
-      hiss.connect(hp); hp.connect(lp); lp.connect(this.rainGain); this.rainGain.connect(this.master); hiss.start();
-      // a slow swell, like gusts pushing the rain against the pane
-      const lfo = ctx.createOscillator(), lfoG = ctx.createGain();
-      lfo.frequency.value = 0.07; lfoG.gain.value = 0.015; lfo.connect(lfoG); lfoG.connect(this.washGain.gain); lfo.start();
-      // drops hitting the glass: a click plus a short glassy ring, a dozen variants
-      this.taps = [];
-      for (let v = 0; v < 12; v++) {
-        const n = Math.floor(sr * 0.09), tb = ctx.createBuffer(1, n, sr), d2 = tb.getChannelData(0);
-        const f1 = 1800 + Math.random() * 3800, f2 = f1 * (1.9 + Math.random() * 0.8), f3 = 700 + Math.random() * 900;
-        const k1 = 60 + Math.random() * 80, ring = Math.random() < 0.35 ? 0.5 : 0.15;
-        for (let i = 0; i < n; i++) {
-          const t = i / sr;
-          d2[i] = (Math.random() * 2 - 1) * Math.exp(-t * 900) * 0.9                       // the click
-            + (Math.sin(2 * Math.PI * f1 * t) + 0.5 * Math.sin(2 * Math.PI * f2 * t)) * Math.exp(-t * k1) * ring
-            + Math.sin(2 * Math.PI * f3 * t) * Math.exp(-t * 90) * 0.25;                    // body of the drop
-        }
-        this.taps.push(tb);
-      }
-      this.tapAcc = 0;
-      this.tapBus = ctx.createGain(); this.tapBus.gain.value = 1;
-      const tapLp = ctx.createBiquadFilter(); tapLp.type = 'lowpass'; tapLp.frequency.value = 6500;
-      this.tapBus.connect(tapLp); tapLp.connect(this.master);
+      // --- background: recorded rain on a window, looped seamlessly; it swells a little inside showers ---
+      this.bedGain = ctx.createGain(); this.bedGain.gain.value = 0;
+      this.bedGain.connect(this.master);
+      rainFile.then(ab => ab && ctx.decodeAudioData(ab)).then(raw => {
+        if (!raw) return;
+        const src = ctx.createBufferSource();
+        src.buffer = seamlessLoop(ctx, raw, 2.5); src.loop = true;
+        src.connect(this.bedGain); src.start(); this.bed = src;
+        this.bedGain.gain.setTargetAtTime(this.bedLevel(this.rainK || 0), ctx.currentTime, 1.2);   // fade in
+      }).catch(e => console.warn('rain sound failed to load', e));
+      // --- music from another room: quiet, muffled by the wall (low-pass), with a little room echo ---
+      this.musicGain = ctx.createGain(); this.musicGain.gain.value = 0;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90;          // the wall swallows deep boom...
+      const wall = ctx.createBiquadFilter(); wall.type = 'lowpass'; wall.frequency.value = 520; wall.Q.value = 0.5;   // ...and almost all treble
+      const wall2 = ctx.createBiquadFilter(); wall2.type = 'lowpass'; wall2.frequency.value = 900;
+      const verb = ctx.createConvolver(); verb.buffer = roomImpulse(ctx, 1.4);
+      const dry = ctx.createGain(), wet = ctx.createGain(); dry.gain.value = 0.75; wet.gain.value = 0.35;
+      hp.connect(wall); wall.connect(wall2); wall2.connect(dry); wall2.connect(verb); verb.connect(wet);
+      dry.connect(this.musicGain); wet.connect(this.musicGain); this.musicGain.connect(this.master);
+      musicFile.then(ab => ab && ctx.decodeAudioData(ab)).then(raw => {
+        if (!raw) return;
+        const src = ctx.createBufferSource();
+        src.buffer = seamlessLoop(ctx, raw, 3); src.loop = true;
+        src.connect(hp); src.start(); this.music = src;
+        this.musicGain.gain.setTargetAtTime(this.musicOn ? this.MUSIC_VOL : 0, ctx.currentTime, 2);   // slow fade in
+      }).catch(e => console.warn('music failed to load', e));
+      $('musicBtn').classList.toggle('off', !this.musicOn);
       $('mute').textContent = this.muted ? '🔇' : '🔊';
+    },
+    toggleMusic() {
+      this.musicOn = !this.musicOn;
+      store.set('rainio.music', this.musicOn ? '1' : '0');
+      $('musicBtn').classList.toggle('off', !this.musicOn);
+      if (this.musicGain) this.musicGain.gain.setTargetAtTime(this.musicOn ? this.MUSIC_VOL : 0, this.ctx.currentTime, 0.4);
     },
     toggle() {
       this.muted = !this.muted;
@@ -514,32 +549,11 @@
       $('mute').textContent = this.muted ? '🔇' : '🔊';
       if (this.master) this.master.gain.setTargetAtTime(this.muted ? 0 : 0.7, this.ctx.currentTime, 0.05);
     },
+    bedLevel(k) { return 0.16 + 0.14 * k; },   // quiet bed, a little louder inside a shower
     setRain(k) {
-      if (!this.ctx) return;
-      const t = this.ctx.currentTime;
-      this.rainGain.gain.setTargetAtTime(0.008 + k * 0.05, t, 0.6);
-      this.washGain.gain.setTargetAtTime(0.045 + k * 0.1, t, 0.8);
       this.rainK = k;
-    },
-    /** Called every frame: schedules raindrops tapping on the window (more of them in a shower). */
-    ambience(dt) {
-      if (!this.ctx || this.muted || this.ctx.state !== 'running') return;
-      const k = this.rainK || 0;
-      this.tapAcc += dt * (9 + 75 * k);
-      let n = 0;
-      while (this.tapAcc >= 1 && n < 12) {
-        this.tapAcc -= 1 + (Math.random() - 0.5) * 0.6; n++;
-        const ctx = this.ctx, t = ctx.currentTime + Math.random() * 0.05;
-        const src = ctx.createBufferSource(), g = ctx.createGain();
-        src.buffer = this.taps[Math.floor(Math.random() * this.taps.length)];
-        src.playbackRate.value = 0.75 + Math.random() * 0.6;
-        const near = Math.random();
-        g.gain.value = (0.015 + 0.06 * near * near) * (0.8 + 0.6 * k);
-        let out = g;
-        if (ctx.createStereoPanner) { const pan = ctx.createStereoPanner(); pan.pan.value = Math.random() * 1.8 - 0.9; g.connect(pan); out = pan; }
-        src.connect(g); out.connect(this.tapBus); src.start(t);
-      }
-      if (this.tapAcc > 3) this.tapAcc = 0;
+      if (!this.ctx || !this.bedGain) return;
+      this.bedGain.gain.setTargetAtTime(this.bedLevel(k), this.ctx.currentTime, 1.5);
     },
     tone(f0, f1, dur, vol, type) {
       if (!this.ctx || this.muted) return;
@@ -565,14 +579,7 @@
       g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.35, t + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
       s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 0.55);
     },
-    death() { this.tone(520, 90, 0.7, 0.15, 'triangle'); },
-    thunder() {
-      if (!this.ctx || this.muted) return;
-      const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
-      s.buffer = this.noise; f.type = 'lowpass'; f.frequency.value = 140;
-      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.9, t + 0.15); g.gain.exponentialRampToValueAtTime(0.0001, t + 2.8);
-      s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 3);
-    }
+    death() { this.tone(520, 90, 0.7, 0.15, 'triangle'); }
   };
 
   // ------------------------------------------------------------------ frame building
@@ -784,12 +791,11 @@
     }
     rainLevel += (rainK - rainLevel) * (1 - Math.exp(-dt * 1.5));
     Sound.setRain(rainLevel);
-    Sound.ambience(dt);
     if (rainLevel > 0.35) {
       nextLightning -= dt;
       if (nextLightning <= 0) { flash = 1; nextLightning = 5 + Math.random() * 10; thunderAt = now + 0.4 + Math.random(); setTimeout(() => { flash = Math.max(flash, 0.7); }, 140); }
     }
-    if (thunderAt && now >= thunderAt) { thunderAt = 0; Sound.thunder(); Haptics.buzz([25, 45, 40, 60, 20]); }
+    if (thunderAt && now >= thunderAt) { thunderAt = 0; Haptics.buzz([25, 45, 40, 60, 20]); }
     // in a shower, the odd raindrop ticks against the phone
     if (S.alive && rainLevel > 0.2 && Math.random() < dt * 2.2 * rainLevel) Haptics.buzz(Math.random() < 0.7 ? 5 : 8);
     tilt.update(dt);

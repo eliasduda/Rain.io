@@ -62,6 +62,10 @@
   #mute { position: fixed; right: 16px; bottom: 176px; pointer-events: auto; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line);
     background: var(--glass); color: var(--txt); font-size: 15px; cursor: pointer; display: none; }
   #hud.on ~ #mute { display: block; }
+  #musicBtn { position: fixed; right: 16px; bottom: 216px; pointer-events: auto; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line);
+    background: var(--glass); color: var(--txt); font-size: 15px; cursor: pointer; display: none; }
+  #hud.on ~ #musicBtn { display: block; }
+  #musicBtn.off { opacity: .45; text-decoration: line-through; }
 
   .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 5; }
   .overlay.hidden { display: none; }
@@ -109,6 +113,7 @@
     #timer { font-size: 26px; }
     #mini { width: 100px; height: 100px; }
     #mute { bottom: 124px; }
+    #musicBtn { bottom: 164px; }
     h1 { font-size: 46px; }
   }
   @media (max-width: 430px) {
@@ -137,6 +142,7 @@
   <canvas id="mini" class="panel"></canvas>
 </div>
 <button id="mute" title="Sound (M)">🔊</button>
+<button id="musicBtn" title="Music (N)">🎵</button>
 
 <div id="menu" class="overlay">
   <div class="card panel">
@@ -154,7 +160,8 @@
       <b>Water</b> makes you surge forward; without it you stick to the glass. You keep leaking – run dry and you evaporate.<br>
       <b>Trails</b> – slip into the thin wet line another drop left and you glide faster on less water.<br>
       <b>Green</b> drops are smaller – absorb them. <b>Red</b> drops are bigger – flee.<br>
-      <b>☔ Showers</b> drop fresh water somewhere on the glass. Follow the arrows!
+      <b>☔ Showers</b> drop fresh water somewhere on the glass. Follow the arrows!<br>
+      <b>Sound:</b> 🔊 or M mutes everything, 🎵 or N just the music.
     </div>
     <div id="status" class="status"><span class="dot"></span><span id="statusTxt">Connecting…</span></div>
   </div>
