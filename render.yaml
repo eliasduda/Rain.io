@@ -1,0 +1,16 @@
+# Render blueprint: New + > Blueprint, pick this repository, and Render sets everything up.
+services:
+  - type: web
+    name: rain-io
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: BOTS          # bots fill the world up to this many drops
+        value: "10"
+      - key: BOTS_MIN      # bots that always stay, however many people play
+        value: "6"
+      - key: TICK          # 20 steps/s leaves headroom on the free 0.1-CPU instance
+        value: "20"

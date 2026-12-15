@@ -1,0 +1,838 @@
+/* Rain.io client: networking (or offline sim), interpolation, input, rendering setup, HUD and sound. */
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+  const { wd, wrap, radius: rad, rainIntensity } = RainSim;
+  const qs = new URLSearchParams(location.search);
+  const glCanvas = $('gl'), uiCanvas = $('ui'), ui = uiCanvas.getContext('2d');
+  const mini = $('mini'), mctx = mini.getContext('2d');
+
+  let renderer;
+  try { renderer = new RainRenderer(glCanvas); }
+  catch (e) {
+    console.error(e);
+    $('err').style.display = 'flex';
+    $('err').textContent = 'Rain.io needs WebGL2. Please try a current Chrome, Edge, Firefox or Safari. (' + e.message.split('\n')[0] + ')';
+    return;
+  }
+
+  // ------------------------------------------------------------------ state
+  const S = {
+    cfg: { WORLD: 4000, MIN_MASS: 8, START_MASS: 25, MAX_ANGLE: 1.05, EAT_RATIO: 1.15 },
+    names: new Map(), meId: 0, alive: false, joinedAt: 0, myMass: 0,
+    snaps: [], offset: null, delay: 0.1,
+    pellets: new Map(), fx: [], kills: new Map(), pstate: new Map(), lastPlayers: new Map(),
+    lb: [], rains: [], knownRains: new Set(), online: 0, rtt: 0,
+    renderT: 0, players: [], focus: null
+  };
+  const cam = { ux: 0, uy: 0, x: 0, y: 0, upp: 1, init: false, focusId: 0, blend: 1 };
+  const bgOff = new Array(12).fill(0);
+  const PELLET_VIS = 1.45; // droplets are drawn a bit larger than their pickup radius for readability
+  // background layers, back to front: [parallax x, parallax y, wrap period x, wrap period y]
+  const LAYERS = [
+    [0.01, 0, 1e6, 1],                   // sky, horizon, city sprawl
+    [0.02, 0, 782 * 256, 1],             // distant skyline
+    [0.045, 0, 95 * 256, 1],             // skyscrapers with rooftops
+    [0.09, 0.09, 260 * 256, 20 * 256],   // tower facades across the street
+    [0.17, 0.17, 130 * 256, 130 * 256],  // street-light bokeh
+    [0.34, 0.34, 240 * 256, 240 * 256]   // near bokeh
+  ];
+  let session = null;
+  let theme = store.get('rainio.theme') === 'city' ? 'city' : 'forest';
+  function setTheme(t) {
+    theme = t; store.set('rainio.theme', t);
+    document.querySelectorAll('#scenery button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
+  }
+  document.querySelectorAll('#scenery button').forEach(b => b.addEventListener('click', () => setTheme(b.dataset.t)));
+  setTheme(theme);
+
+  // ------------------------------------------------------------------ sessions
+  class NetSession {
+    constructor(url, onOpen, onFail) {
+      this.local = false; this.opened = false;
+      this.ws = new WebSocket(url);
+      this.timer = setTimeout(() => { if (!this.opened) { this.ws.close(); onFail(); onFail = () => {}; } }, 3500);
+      this.ws.onopen = () => { this.opened = true; clearTimeout(this.timer); onOpen(); };
+      this.ws.onmessage = e => { let m; try { m = JSON.parse(e.data); } catch { return; } onMsg(m); };
+      this.ws.onclose = () => { clearTimeout(this.timer); if (!this.opened) { onFail(); onFail = () => {}; } else onDisconnect(); };
+    }
+    send(m) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(m)); }
+    update() {}
+  }
+  class LocalSession {
+    constructor() {
+      this.local = true; this.acc = 0;
+      this.room = new RainSim.Room({});
+      this.cl = this.room.addClient(m => onMsg(m));
+    }
+    send(m) { this.room.message(this.cl, m); }
+    update(dt) {
+      this.acc += Math.min(dt, 0.25);
+      const step = 1 / 30;
+      while (this.acc >= step) { this.acc -= step; this.room.tick(step); }
+    }
+  }
+
+  function serverUrl() {
+    let s = qs.get('server') || window.RAIN_SERVER || '';
+    if (s) {
+      s = s.replace(/^http/, 'ws');
+      if (!/^wss?:\/\//.test(s)) s = (location.protocol === 'https:' ? 'wss://' : 'ws://') + s;
+      if (!/\/ws\/?$/.test(s)) s = s.replace(/\/$/, '') + '/ws';
+      return s;
+    }
+    if (location.protocol === 'http:' || location.protocol === 'https:') return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    return null;
+  }
+
+  function setStatus(kind, text) { $('status').className = 'status ' + kind; $('statusTxt').textContent = text; }
+
+  function startOffline(reason) {
+    resetWorld();
+    session = new LocalSession();
+    S.delay = 0.045;
+    setStatus('offline', 'Offline practice – bots only' + (reason ? ' (' + reason + ')' : ''));
+  }
+
+  function connect() {
+    const url = serverUrl();
+    if (qs.has('offline') || !url) return startOffline(url ? '' : 'no server');
+    setStatus('', 'Connecting to ' + url.replace(/^wss?:\/\//, '') + ' …');
+    try {
+      session = new NetSession(url, () => {
+        S.delay = 0.1;
+        setStatus('online', 'Online');
+      }, () => startOffline('server not reachable'));
+    } catch (e) { startOffline('server not reachable'); }
+  }
+
+  function onDisconnect() {
+    setStatus('offline', 'Disconnected – reload to reconnect, or keep playing offline');
+    showMenu();
+    startOffline('disconnected');
+  }
+
+  function resetWorld() {
+    S.snaps = []; S.offset = null; S.pellets.clear(); S.fx = []; S.kills.clear(); S.pstate.clear(); S.lastPlayers.clear();
+    S.names.clear(); S.meId = 0; S.alive = false; S.lb = []; S.rains = []; S.knownRains.clear(); cam.init = false;
+  }
+
+  // ------------------------------------------------------------------ messages
+  function onMsg(m) {
+    switch (m.t) {
+      case 'hello':
+        Object.assign(S.cfg, m.cfg);
+        for (const [id, n, b] of m.names) S.names.set(id, { n, b });
+        S.online = m.online;
+        break;
+      case 'n':
+        for (const [id, n, b] of m.l) S.names.set(id, { n, b });
+        break;
+      case 'joined':
+        S.meId = m.id; S.alive = true; S.joinedAt = performance.now(); S.myMass = S.cfg.START_MASS;
+        break;
+      case 's': onSnap(m); break;
+      case 'lb':
+        S.lb = m.l; S.online = m.online; S.lbAt = performance.now();
+        S.rains = m.rains.map(([id, x, y, r, start, end]) => ({ id, x, y, r, start, end }));
+        for (const rn of S.rains) if (!S.knownRains.has(rn.id)) { S.knownRains.add(rn.id); announceRain(rn); }
+        updateBoard();
+        break;
+      case 'k':
+        S.kills.set(m.v, m.k);
+        if (m.k === S.meId && S.alive) Sound.gulp();
+        addFeed(m.kn ? `<b>${esc(m.kn)}</b> absorbed <b>${esc(m.vn)}</b>` : `<b>${esc(m.vn)}</b> evaporated`);
+        break;
+      case 'dead': onDead(m); break;
+      case 'pong': S.rtt = performance.now() - m.c; break;
+    }
+  }
+
+  function onSnap(m) {
+    const now = performance.now() / 1000;
+    const off = m.st - now;
+    if (S.offset === null || off > S.offset || Math.abs(off - S.offset) > 1) S.offset = off;
+    else S.offset += (off - S.offset) * 0.02;
+    const pm = new Map();
+    for (const p of m.p) pm.set(p[0], p);
+    S.snaps.push({ st: m.st, f: m.f, me: m.me, pm, a: m.a, r: m.r, applied: false });
+    if (m.me) { S.dashCd = m.dc || 0; S.dashCdAt = now; }
+    if (S.snaps.length > 240) { const old = S.snaps.shift(); if (!old.applied) applyEvents(old, S.renderT); }
+  }
+
+  function applyEvents(s, t) {
+    for (const [id, by] of s.r) {
+      const p = S.pellets.get(id);
+      if (!p) continue;
+      S.pellets.delete(id);
+      if (by > 0) {
+        S.fx.push({ k: 'abs', x: p.x, y: p.y, r: p.r, to: by, t0: t, dur: 0.16 });
+        if (by === S.meId) Sound.plip(p.m);
+      } else if (by === 0) S.fx.push({ k: 'fade', x: p.x, y: p.y, r: p.r, t0: t, dur: 0.5 });
+    }
+    for (const [id, x, y, m, kind, age] of s.a) {
+      const r = rad(m);
+      S.pellets.set(id, { id, x, y, m, r, kind, born: t - age });
+      if (kind === 1 && age < 0.25) splash(x, y, r, t);
+    }
+    s.applied = true;
+  }
+
+  function splash(x, y, r, t) {
+    const n = 4 + (Math.random() * 3 | 0);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, v = 50 + Math.random() * 90;
+      S.fx.push({ k: 'spl', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: r * (0.25 + Math.random() * 0.2), t0: t, dur: 0.3 + Math.random() * 0.2 });
+    }
+  }
+
+  // ------------------------------------------------------------------ interpolation
+  function samplePlayers(rt) {
+    const snaps = S.snaps;
+    for (const s of snaps) { if (s.st > rt) break; if (!s.applied) applyEvents(s, rt); }
+    let a = null, b = null;
+    for (let i = 0; i < snaps.length; i++) { if (snaps[i].st <= rt) a = snaps[i]; else { b = snaps[i]; break; } }
+    if (!a) a = b;
+    if (!a) return null;
+    const ai = snaps.indexOf(a);
+    if (ai > 0) snaps.splice(0, ai);
+    const out = [];
+    const mk = p => ({ id: p[0], x: p[1], y: p[2], m: p[3], a: p[4], prot: p[5] & 1, dash: p[5] & 2, slip: p[5] & 4, npc: p[5] & 8 });
+    if (!b || b === a) for (const p of a.pm.values()) out.push(mk(p));
+    else {
+      const k = Math.max(0, Math.min(1, (rt - a.st) / (b.st - a.st)));
+      const W = S.cfg.WORLD;
+      for (const pb of b.pm.values()) {
+        const pa = a.pm.get(pb[0]);
+        if (!pa) { out.push(mk(pb)); continue; }
+        out.push({
+          id: pb[0], x: wrap(pa[1] + wd(pb[1] - pa[1], W) * k, W), y: wrap(pa[2] + wd(pb[2] - pa[2], W) * k, W),
+          m: pa[3] + (pb[3] - pa[3]) * k, a: pa[4] + (pb[4] - pa[4]) * k, prot: pb[5] & 1, dash: pb[5] & 2, slip: pb[5] & 4, npc: pb[5] & 8
+        });
+      }
+    }
+    const src = b && (rt - a.st) > (b.st - a.st) * 0.5 ? b : a;
+    return { players: out, focusId: src.f, me: src.me };
+  }
+
+  // ------------------------------------------------------------------ input
+  const input = { mode: 'mouse', mx: innerWidth / 2, my: innerHeight, left: false, right: false, steer: 0, lastSent: 9, lastSendT: 0 };
+  addEventListener('pointermove', e => { input.mx = e.clientX; input.my = e.clientY; input.mode = 'mouse'; });
+  addEventListener('pointerdown', e => { if (e.target === uiCanvas || e.target === glCanvas || e.target === document.body) { input.mx = e.clientX; input.my = e.clientY; input.mode = 'mouse'; } });
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT' && e.key !== 'Enter') return;
+    const k = e.key.toLowerCase();
+    if (k === 'a' || k === 'arrowleft') { input.left = true; input.mode = 'keys'; }
+    if (k === 'd' || k === 'arrowright') { input.right = true; input.mode = 'keys'; }
+    if (k === 'm' && e.target.tagName !== 'INPUT') Sound.toggle();
+    if ((k === 'shift' || k === ' ') && e.target.tagName !== 'INPUT') { e.preventDefault(); dash(); }
+    if (k === 'enter') {
+      if (!$('menu').classList.contains('hidden')) play();
+      else if (!$('dead').classList.contains('hidden')) play();
+    }
+  });
+  addEventListener('keyup', e => {
+    const k = e.key.toLowerCase();
+    if (k === 'a' || k === 'arrowleft') input.left = false;
+    if (k === 'd' || k === 'arrowright') input.right = false;
+  });
+
+  function dashLeft() { return Math.max(0, (S.dashCd || 0) - (performance.now() / 1000 - (S.dashCdAt || 0))); }
+  function dash() {
+    if (!session || !S.alive || dashLeft() > 0.05) return;
+    session.send({ t: 'dash' });
+    Sound.whoosh();
+  }
+  $('dashBtn').addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); dash(); });
+
+  function computeSteer(me, sx, sy) {
+    const MA = S.cfg.MAX_ANGLE;
+    if (input.mode === 'keys') return (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    const dx = input.mx - sx, dy = input.my - sy;
+    if (Math.abs(dx) < 4 && dy > -4) return 0;
+    let ang = dy <= 2 ? Math.sign(dx) * MA : Math.atan2(dx, dy);
+    return Math.max(-1, Math.min(1, ang / MA));
+  }
+
+  function sendInput(now) {
+    if (!session || !S.alive) return;
+    if (Math.abs(input.steer - input.lastSent) > 0.02 || now - input.lastSendT > 250) {
+      if (now - input.lastSendT < 45) return;
+      session.send({ t: 'in', s: Math.round(input.steer * 1000) / 1000 });
+      input.lastSent = input.steer; input.lastSendT = now;
+    }
+  }
+
+  // ------------------------------------------------------------------ menu / death
+  $('name').value = store.get('rainio.name') || '';
+  $('play').onclick = play;
+  $('again').onclick = play;
+  $('mute').onclick = () => Sound.toggle();
+  function play() {
+    if (!session) return;
+    Sound.init();
+    const name = $('name').value.trim();
+    store.set('rainio.name', name);
+    session.send({ t: 'join', name });
+    $('menu').classList.add('hidden');
+    $('dead').classList.add('hidden');
+    $('hud').classList.add('on');
+    document.activeElement && document.activeElement.blur();
+  }
+  function showMenu() { $('menu').classList.remove('hidden'); $('dead').classList.add('hidden'); }
+  function onDead(m) {
+    S.alive = false; S.meId = 0;
+    Sound.death();
+    const best = Math.max(+store.get('rainio.best') || 0, 0);
+    const isBest = m.time > best;
+    if (isBest) store.set('rainio.best', m.time);
+    $('deadTitle').textContent = m.by ? 'Absorbed!' : 'You evaporated';
+    $('deadSub').textContent = m.by ? `${m.by} swallowed your drop.` : 'Your drop ran dry on the glass.';
+    $('dTime').textContent = fmtTime(m.time);
+    $('dBest').textContent = fmtTime(Math.max(best, m.time));
+    $('dPeak').textContent = m.peak;
+    $('dKills').textContent = m.kills;
+    $('newBest').textContent = isBest && m.time > 5 ? '★ New personal best!' : '';
+    setTimeout(() => { if (!S.alive) $('dead').classList.remove('hidden'); }, 900);
+  }
+
+  // ------------------------------------------------------------------ HUD
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtTime = s => { s = Math.floor(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const nameOf = id => (S.names.get(id) || { n: '…' }).n;
+
+  function updateBoard() {
+    const ext = S.lbAt ? (performance.now() - S.lbAt) / 1000 : 0;
+    $('lb').innerHTML = S.lb.map(([id, secs]) =>
+      `<li class="${id === S.meId ? 'me' : ''}"><span class="n">${esc(nameOf(id))}</span><span class="v">${fmtTime(secs + ext)}</span></li>`).join('');
+    $('onlineTxt').textContent = session && session.local ? 'offline practice · bots' : `${S.online} online` + (S.rtt ? ` · ${Math.round(S.rtt)} ms` : '');
+  }
+
+  function addFeed(html) {
+    const d = document.createElement('div');
+    d.innerHTML = html;
+    $('feed').appendChild(d);
+    while ($('feed').children.length > 4) $('feed').firstChild.remove();
+    setTimeout(() => { d.style.opacity = 0; }, 4000);
+    setTimeout(() => d.remove(), 5200);
+  }
+
+  let bannerTimer = 0;
+  function banner(text, ms) {
+    $('banner').textContent = text;
+    $('banner').classList.add('on');
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => $('banner').classList.remove('on'), ms || 3500);
+  }
+  function announceRain(rn) {
+    if (!S.alive || !S.focus) return;
+    const W = S.cfg.WORLD, dx = wd(rn.x - S.focus.x, W), dy = wd(rn.y - S.focus.y, W);
+    const dirs = ['east', 'south-east', 'south', 'south-west', 'west', 'north-west', 'north', 'north-east'];
+    const dir = dirs[((Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) % 8) + 8) % 8];
+    banner(Math.hypot(dx, dy) < rn.r ? '☔ A shower is starting right here!' : `☔ Rain shower to the ${dir}!`);
+  }
+
+  function updateHud(me) {
+    if (!S.alive) return;
+    $('timer').innerHTML = fmtTime((performance.now() - S.joinedAt) / 1000) + '<small>alive</small>';
+    if (me) {
+      S.myMass = me.m;
+      const min = S.cfg.MIN_MASS;
+      const pct = Math.max(0, Math.min(1, Math.log(me.m / min) / Math.log(400 / min)));
+      $('waterFill').style.width = (pct * 100).toFixed(1) + '%';
+      $('water').classList.toggle('low', me.m < min * 1.6);
+      $('waterTxt').textContent = `💧 ${Math.round(me.m)} water` + (me.m < min * 1.6 ? ' – drying out!' : '');
+      const left = dashLeft(), cd = S.cfg.DASH_COOLDOWN || 4;
+      $('dashFill').style.width = ((1 - left / cd) * 100).toFixed(1) + '%';
+      $('dash').classList.toggle('ready', left <= 0.05);
+      $('dashTxt').textContent = left <= 0.05 ? '⚡ Dash ready – Shift' : `⚡ Dash in ${left.toFixed(1)} s`;
+      $('dashBtn').classList.toggle('ready', left <= 0.05);
+      $('slip').classList.toggle('on', !!me.slip);
+    }
+  }
+
+  // ------------------------------------------------------------------ sound (tiny procedural synth)
+  const Sound = {
+    ctx: null, master: null, rainGain: null, muted: store.get('rainio.muted') === '1', lastPlip: 0,
+    init() {
+      if (this.ctx) { this.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = this.ctx = new AC();
+      this.master = ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.7; this.master.connect(ctx.destination);
+      const len = ctx.sampleRate * 2, buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noise = buf;
+      // --- rain against the window: a soft wash, a light hiss, and lots of little taps on the glass ---
+      const sr = ctx.sampleRate, blen = sr * 4, brown = ctx.createBuffer(2, blen, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const b = brown.getChannelData(ch); let v = 0;
+        for (let i = 0; i < blen; i++) { v = (v + 0.02 * (Math.random() * 2 - 1)) / 1.02; b[i] = v * 3.5; }
+      }
+      const wash = ctx.createBufferSource(); wash.buffer = brown; wash.loop = true;
+      const washLp = ctx.createBiquadFilter(); washLp.type = 'lowpass'; washLp.frequency.value = 650;
+      this.washGain = ctx.createGain(); this.washGain.gain.value = 0.05;
+      wash.connect(washLp); washLp.connect(this.washGain); this.washGain.connect(this.master); wash.start();
+      const hiss = ctx.createBufferSource(); hiss.buffer = buf; hiss.loop = true;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 2600;
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 7500;
+      this.rainGain = ctx.createGain(); this.rainGain.gain.value = 0.01;
+      hiss.connect(hp); hp.connect(lp); lp.connect(this.rainGain); this.rainGain.connect(this.master); hiss.start();
+      // a slow swell, like gusts pushing the rain against the pane
+      const lfo = ctx.createOscillator(), lfoG = ctx.createGain();
+      lfo.frequency.value = 0.07; lfoG.gain.value = 0.015; lfo.connect(lfoG); lfoG.connect(this.washGain.gain); lfo.start();
+      // drops hitting the glass: a click plus a short glassy ring, a dozen variants
+      this.taps = [];
+      for (let v = 0; v < 12; v++) {
+        const n = Math.floor(sr * 0.09), tb = ctx.createBuffer(1, n, sr), d2 = tb.getChannelData(0);
+        const f1 = 1800 + Math.random() * 3800, f2 = f1 * (1.9 + Math.random() * 0.8), f3 = 700 + Math.random() * 900;
+        const k1 = 60 + Math.random() * 80, ring = Math.random() < 0.35 ? 0.5 : 0.15;
+        for (let i = 0; i < n; i++) {
+          const t = i / sr;
+          d2[i] = (Math.random() * 2 - 1) * Math.exp(-t * 900) * 0.9                       // the click
+            + (Math.sin(2 * Math.PI * f1 * t) + 0.5 * Math.sin(2 * Math.PI * f2 * t)) * Math.exp(-t * k1) * ring
+            + Math.sin(2 * Math.PI * f3 * t) * Math.exp(-t * 90) * 0.25;                    // body of the drop
+        }
+        this.taps.push(tb);
+      }
+      this.tapAcc = 0;
+      this.tapBus = ctx.createGain(); this.tapBus.gain.value = 1;
+      const tapLp = ctx.createBiquadFilter(); tapLp.type = 'lowpass'; tapLp.frequency.value = 6500;
+      this.tapBus.connect(tapLp); tapLp.connect(this.master);
+      $('mute').textContent = this.muted ? '🔇' : '🔊';
+    },
+    toggle() {
+      this.muted = !this.muted;
+      store.set('rainio.muted', this.muted ? '1' : '0');
+      $('mute').textContent = this.muted ? '🔇' : '🔊';
+      if (this.master) this.master.gain.setTargetAtTime(this.muted ? 0 : 0.7, this.ctx.currentTime, 0.05);
+    },
+    setRain(k) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      this.rainGain.gain.setTargetAtTime(0.008 + k * 0.05, t, 0.6);
+      this.washGain.gain.setTargetAtTime(0.045 + k * 0.1, t, 0.8);
+      this.rainK = k;
+    },
+    /** Called every frame: schedules raindrops tapping on the window (more of them in a shower). */
+    ambience(dt) {
+      if (!this.ctx || this.muted || this.ctx.state !== 'running') return;
+      const k = this.rainK || 0;
+      this.tapAcc += dt * (9 + 75 * k);
+      let n = 0;
+      while (this.tapAcc >= 1 && n < 12) {
+        this.tapAcc -= 1 + (Math.random() - 0.5) * 0.6; n++;
+        const ctx = this.ctx, t = ctx.currentTime + Math.random() * 0.05;
+        const src = ctx.createBufferSource(), g = ctx.createGain();
+        src.buffer = this.taps[Math.floor(Math.random() * this.taps.length)];
+        src.playbackRate.value = 0.75 + Math.random() * 0.6;
+        const near = Math.random();
+        g.gain.value = (0.015 + 0.06 * near * near) * (0.8 + 0.6 * k);
+        let out = g;
+        if (ctx.createStereoPanner) { const pan = ctx.createStereoPanner(); pan.pan.value = Math.random() * 1.8 - 0.9; g.connect(pan); out = pan; }
+        src.connect(g); out.connect(this.tapBus); src.start(t);
+      }
+      if (this.tapAcc > 3) this.tapAcc = 0;
+    },
+    tone(f0, f1, dur, vol, type) {
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+    },
+    plip(m) {
+      const now = performance.now();
+      if (now - this.lastPlip < 45) return;
+      this.lastPlip = now;
+      const f = 700 + Math.random() * 500 - m * 40;
+      this.tone(f, f * 2.2, 0.07, 0.05);
+    },
+    gulp() { this.tone(180, 520, 0.18, 0.22); },
+    whoosh() {
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+      s.buffer = this.noise; f.type = 'bandpass'; f.Q.value = 1.2;
+      f.frequency.setValueAtTime(600, t); f.frequency.exponentialRampToValueAtTime(3200, t + 0.35);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.35, t + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+      s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 0.55);
+    },
+    death() { this.tone(520, 90, 0.7, 0.15, 'triangle'); },
+    thunder() {
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+      s.buffer = this.noise; f.type = 'lowpass'; f.frequency.value = 140;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.9, t + 0.15); g.gain.exponentialRampToValueAtTime(0.0001, t + 2.8);
+      s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 3);
+    }
+  };
+
+  // ------------------------------------------------------------------ frame building
+  let blobs = new Float32Array(8 * 2048), nBlobs = 0;
+  let stamps = new Float32Array(4 * 256), nStamps = 0;
+  let view = { w: 0, h: 0, ax: 0, ay: 0 };
+
+  function pushBlob(x, y, r, tint, hgt = 1) { pushBlobRaw(x, y, r, tint, hgt, 0); }
+  function pushBlobRaw(x, y, r, tint, hgt = 1, dull = 0) {
+    const sx = wd(x - cam.x, S.cfg.WORLD) / cam.upp + view.ax;
+    const sy = wd(y - cam.y, S.cfg.WORLD) / cam.upp + view.ay;
+    const R = r / cam.upp * 1.49;
+    if (R < 0.3 || sx < -R || sy < -R || sx > view.w + R || sy > view.h + R) return;
+    if (nBlobs * 8 + 8 > blobs.length) { const nb = new Float32Array(blobs.length * 2); nb.set(blobs); blobs = nb; }
+    const o = nBlobs * 8;
+    blobs[o] = sx; blobs[o + 1] = sy; blobs[o + 2] = R; blobs[o + 3] = tint; blobs[o + 4] = hgt === undefined ? 1 : hgt; blobs[o + 5] = dull;
+    nBlobs++;
+  }
+  function pushStamp(x, y, r, ch) {
+    const W = S.cfg.WORLD;
+    const xs = [x], ys = [y];
+    if (x < r) xs.push(x + W); else if (x > W - r) xs.push(x - W);
+    if (y < r) ys.push(y + W); else if (y > W - r) ys.push(y - W);
+    for (const sx of xs) for (const sy of ys) {
+      if (nStamps * 4 + 4 > stamps.length) { const nb = new Float32Array(stamps.length * 2); nb.set(stamps); stamps = nb; }
+      stamps.set([sx, sy, r, ch], nStamps * 4);
+      nStamps++;
+    }
+  }
+
+  /** Droplets on glass are never perfect circles: 1–3 merged lobes, mostly sagging downwards. */
+  const hashN = (n, k) => { const x = Math.sin(n * 12.9898 + k * 78.233) * 43758.5453; return x - Math.floor(x); };
+  function pelletBlobs(p, s) {
+    const r = p.r * s * PELLET_VIS;
+    const h = k => hashN(p.id, k);
+    if (p.kind === 2) {                                              // trail beads: small, sagging
+      pushBlob(p.x, p.y, r, 0); pushBlob(p.x, p.y + r * 0.25, r * 0.7, 0, 0.8); return;
+    }
+    const shape = h(1);
+    if (shape < 0.3) {                                               // round bead with a sagging belly
+      pushBlob(p.x + (h(2) - 0.5) * r * 0.1, p.y - r * 0.08, r * 0.9, 0);
+      pushBlob(p.x, p.y + r * (0.2 + 0.15 * h(3)), r * (0.62 + 0.15 * h(4)), 0, 0.9);
+    } else if (shape < 0.55) {                                       // stretched, slightly tilted
+      const a = Math.PI / 2 + (h(2) - 0.5) * 0.9, len = r * (0.35 + 0.35 * h(3));
+      for (let i = -1; i <= 1; i++) pushBlob(p.x + Math.cos(a) * len * i, p.y + Math.sin(a) * len * i, r * (0.72 - 0.12 * Math.abs(i) + (i > 0 ? 0.1 : 0)), 0, 0.95);
+    } else if (shape < 0.8) {                                        // two drops that merged
+      const a = (h(2) - 0.5) * 3 + Math.PI / 2, d = r * (0.4 + 0.25 * h(3));
+      pushBlob(p.x - Math.cos(a) * d * 0.4, p.y - Math.sin(a) * d * 0.4, r * 0.8, 0);
+      pushBlob(p.x + Math.cos(a) * d * 0.6, p.y + Math.sin(a) * d * 0.6, r * (0.45 + 0.3 * h(4)), 0, 0.9);
+    } else {                                                         // lumpy cluster
+      pushBlob(p.x, p.y, r * 0.7, 0);
+      for (let i = 0; i < 3; i++) {
+        const a = h(5 + i) * 6.283, d = r * (0.3 + 0.25 * h(9 + i));
+        pushBlob(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, r * (0.35 + 0.25 * h(12 + i)), 0, 0.85);
+      }
+    }
+  }
+
+  /** Tracks where each drop has been, how fast it moves, and how long its tail is. */
+  function trackPath(p, dt) {
+    const W = S.cfg.WORLD;
+    let st = S.pstate.get(p.id);
+    if (!st) S.pstate.set(p.id, st = { lastM: p.m, wob: 0, run: 0 });
+    if (p.m > st.lastM + 0.3) st.wob = Math.min(1, st.wob + (p.m - st.lastM) / p.m * 6);
+    st.lastM = p.m;
+    st.wob *= Math.exp(-dt * 5);
+    const r = rad(p.m);
+    if (st.ux === undefined) { st.ux = p.x; st.uy = p.y; st.pts = [{ x: p.x, y: p.y }]; st.spd = 0; st.L = 0; return st; }
+    const dx = wd(p.x - wrap(st.ux, W), W), dy = wd(p.y - wrap(st.uy, W), W), d = Math.hypot(dx, dy);
+    if (d > 400) { st.ux = p.x; st.uy = p.y; st.pts = [{ x: p.x, y: p.y }]; st.L = 0; return st; }
+    st.ux += dx; st.uy += dy;
+    if (dt > 0.002) st.spd += (d / dt - st.spd) * (1 - Math.exp(-dt * 5));
+    const last = st.pts[0];
+    if (Math.hypot(st.ux - last.x, st.uy - last.y) > Math.max(1.5, r * 0.15)) st.pts.unshift({ x: st.ux, y: st.uy });
+    // fast drops stretch a long tail; a stuck drop pulls it back in and turns round
+    const Lt = r * (0.3 + 6 * Math.min(1, st.spd / 380));
+    st.L += (Lt - st.L) * (1 - Math.exp(-dt * (Lt > st.L ? 6 : 2.5)));
+    st.run += (Math.min(1, st.spd / 300) - (st.run || 0)) * (1 - Math.exp(-dt * 8)) || 0;
+    let acc = 0;
+    for (let i = 1; i < st.pts.length; i++) {
+      acc += Math.hypot(st.pts[i].x - st.pts[i - 1].x, st.pts[i].y - st.pts[i - 1].y);
+      if (acc > st.L + r * 2) { st.pts.length = i + 1; break; }
+    }
+    return st;
+  }
+
+  /**
+   * A resting drop is a round bead that sags a little at the bottom. A running drop stretches
+   * into a slug: heavy round head, a short neck, then a thin rivulet wandering back up its path.
+   */
+  function playerBlobs(p, tint, t, scale, st) {
+    const wob = st ? st.wob : 0, run = st ? st.run : 0;
+    let r = rad(p.m) * scale;
+    if (p.prot) r *= 0.92 + 0.08 * Math.sin(t * 14);
+    const hr = r * (0.8 + 0.06 * run + wob * 0.1 * Math.sin(t * 32));
+    const rest = 1 - run;
+    pushBlob(p.x, p.y - r * 0.06 * rest, hr, tint, 1);
+    pushBlob(p.x + r * 0.08 * Math.sin(t * 0.7 + p.id), p.y + r * 0.22 * rest, r * 0.78, tint, 0.9);   // sagging bottom
+    // the contact line catches on tiny flaws in the glass: lumps that slowly creep and change
+    for (let i = 0; i < 5; i++) {
+      const h1 = hashN(p.id, 20 + i), h2 = hashN(p.id, 30 + i);
+      // spread around the drop, mostly sideways and below (the top is held flat by the glass)
+      let a = (i / 5 + h1 * 0.15) * 6.283 + Math.sin(t * (0.2 + 0.2 * h2) + i * 1.7) * 0.5;
+      if (Math.sin(a) < -0.3) a = Math.PI - a;
+      const d = r * (0.5 + 0.2 * Math.sin(t * (0.3 + 0.3 * h1) + h2 * 6.283)) * (0.3 + 0.7 * rest);
+      pushBlob(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d + r * 0.1 * rest, r * (0.34 + 0.2 * h2), tint, 0.8);
+    }
+    if (!st || !st.pts || st.pts.length < 2 || st.L < r * 0.15) return;
+    // walk back along the path the drop actually took
+    const L = st.L * scale, nr = r * (0.55 + 0.6 * run);
+    const width = s => r * (0.62 * Math.exp(-s / nr) + 0.36 * Math.pow(Math.max(0, 1 - s / L), 0.5) + 0.04);
+    let ax = st.ux, ay = st.uy, acc = 0, s = Math.max(0.8, width(0) * 0.45);
+    for (let i = 0; i < st.pts.length && s <= L; i++) {
+      const bx = st.pts[i].x, by = st.pts[i].y, seg = Math.hypot(bx - ax, by - ay);
+      while (seg > 0 && s <= acc + seg && s <= L) {
+        const k = (s - acc) / seg, u = s / L, neck = Math.exp(-s / nr);
+        const rr = width(s);                                                    // head → neck → thin rivulet
+        const step = Math.max(0.6, rr * 0.28);                                  // dense enough to stay one smooth line
+        const thick = (0.5 + 0.55 * neck) * Math.pow(1 - u, 0.5);                // flattens into a film far up
+        const norm = Math.min(1, step / (1.6 * rr));                            // overlapping blobs must not add up
+        pushBlob(p.x + (ax + (bx - ax) * k - st.ux), p.y + (ay + (by - ay) * k - st.uy), rr, tint, thick * norm);
+        s += step;
+      }
+      acc += seg; ax = bx; ay = by;
+    }
+  }
+
+  // ------------------------------------------------------------------ main loop
+  let lastFrame = performance.now(), lastHud = 0, lastMini = 0, lastView = 0, lastPing = 0;
+  let flash = 0, nextLightning = 6, thunderAt = 0, rainLevel = 0;
+
+  function resize() {
+    const w = innerWidth, h = innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    renderer.resize(w, h, dpr);
+    uiCanvas.width = Math.round(w * dpr); uiCanvas.height = Math.round(h * dpr);
+    ui.setTransform(dpr, 0, 0, dpr, 0, 0);
+    mini.width = mini.clientWidth * dpr; mini.height = mini.clientHeight * dpr;
+    view = { w, h, ax: w / 2, ay: h * 0.32, dpr };
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  function frame(nowMs) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(0.1, Math.max(0, (nowMs - lastFrame) / 1000));
+    lastFrame = nowMs;
+    if (innerWidth !== view.w || innerHeight !== view.h) resize();
+    if (session) session.update(dt);
+
+    const now = nowMs / 1000;
+    const W = S.cfg.WORLD;
+    const rt = S.offset === null ? 0 : now + S.offset - S.delay;
+    S.renderT = rt;
+    const sample = S.offset === null ? null : samplePlayers(rt);
+    const players = sample ? sample.players : [];
+    const byId = new Map(players.map(p => [p.id, p]));
+    if (sample && sample.me && !S.meId && S.alive) S.meId = sample.me;
+    const me = S.alive ? byId.get(S.meId) : null;
+    const focus = (sample && byId.get(sample.focusId)) || me || null;
+
+    // vanished players -> absorb / evaporate effects
+    for (const [id, p] of S.lastPlayers) {
+      if (byId.has(id)) continue;
+      const killer = S.kills.get(id);
+      if (killer && byId.has(killer)) S.fx.push({ k: 'abs', x: p.x, y: p.y, r: rad(p.m), to: killer, t0: rt, dur: 0.28, player: p });
+      else if (id === S.meId || Math.abs(wd(p.x - cam.x, W)) < view.w * cam.upp) S.fx.push({ k: 'evap', x: p.x, y: p.y, r: rad(p.m), t0: rt, dur: 0.7, player: p });
+      S.pstate.delete(id);
+    }
+    S.lastPlayers = byId;
+    for (const p of players) trackPath(p, dt);
+
+    // camera
+    if (focus) {
+      S.focus = focus;
+      if (!cam.init) { cam.ux = focus.x; cam.uy = focus.y; cam.init = true; cam.focusId = focus.id; }
+      if (cam.focusId !== focus.id) { cam.focusId = focus.id; cam.blend = 0; }
+      cam.blend = Math.min(1, cam.blend + dt * 0.8);
+      const k = cam.blend >= 1 ? 1 : 1 - Math.exp(-dt * (2 + cam.blend * 10));
+      const ox = cam.ux, oy = cam.uy;
+      cam.ux += wd(focus.x - wrap(cam.ux, W), W) * k;
+      cam.uy += wd(focus.y - wrap(cam.uy, W), W) * k;
+      const r = rad(focus.m);
+      const baseUpp = 820 / Math.sqrt(view.w * view.h);
+      const fst = S.pstate.get(focus.id);
+      let target = baseUpp * Math.pow(Math.max(r, 18) / 20, 0.45) * (1 + 0.22 * Math.min(1, (fst ? fst.spd : 0) / 450));
+      target = Math.min(target, 3200 / Math.max(view.w, view.h));
+      cam.upp += (target - cam.upp) * (1 - Math.exp(-dt * 2));
+      LAYERS.forEach(([px, py, perX, perY], i) => {
+        bgOff[i * 2] = (bgOff[i * 2] + (cam.ux - ox) / cam.upp * px) % perX;
+        bgOff[i * 2 + 1] = (bgOff[i * 2 + 1] + (cam.uy - oy) / cam.upp * py) % perY;
+      });
+    } else if (!cam.init) { cam.upp = 820 / Math.sqrt(view.w * view.h); }
+    cam.x = wrap(cam.ux, W); cam.y = wrap(cam.uy, W);
+
+    // steering
+    if (me) {
+      const sx = wd(me.x - cam.x, W) / cam.upp + view.ax, sy = wd(me.y - cam.y, W) / cam.upp + view.ay;
+      input.steer = computeSteer(me, sx, sy);
+      sendInput(nowMs);
+    }
+
+    // rain intensity around the camera
+    let rainK = 0;
+    for (const rn of S.rains) {
+      const d = Math.hypot(wd(rn.x - cam.x, W), wd(rn.y - cam.y, W));
+      const k = rainIntensity(rn, rt) * Math.max(0, Math.min(1, (rn.r * 1.7 - d) / (rn.r * 0.9)));
+      rainK = Math.max(rainK, k);
+    }
+    rainLevel += (rainK - rainLevel) * (1 - Math.exp(-dt * 1.5));
+    Sound.setRain(rainLevel);
+    Sound.ambience(dt);
+    if (rainLevel > 0.35) {
+      nextLightning -= dt;
+      if (nextLightning <= 0) { flash = 1; nextLightning = 5 + Math.random() * 10; thunderAt = now + 0.4 + Math.random(); setTimeout(() => { flash = Math.max(flash, 0.7); }, 140); }
+    }
+    if (thunderAt && now >= thunderAt) { thunderAt = 0; Sound.thunder(); }
+    flash *= Math.exp(-dt * 7);
+
+    // ---- blobs ----
+    nBlobs = 0; nStamps = 0;
+    const hwU = (view.w / 2 + 60) * cam.upp, hhU = (view.h / 2 + 60) * cam.upp;
+    const cyU = cam.y + (view.h / 2 - view.ay) * cam.upp;
+    for (const p of S.pellets.values()) {
+      if (Math.abs(wd(p.x - cam.x, W)) > hwU || Math.abs(wd(p.y - cyU, W)) > hhU) continue;
+      const age = rt - p.born;
+      let s = 1;
+      if (age < 0.25) { const x = Math.max(0, age) / 0.25; s = 1 + 2.2 * Math.pow(x - 1, 3) + 1.2 * Math.pow(x - 1, 2); s = Math.max(0.05, s); }
+      pelletBlobs(p, s);
+    }
+    const myM = me ? me.m : 0, ER = S.cfg.EAT_RATIO;
+    for (const p of players) {
+      let tint = 0;
+      if (me && p.id !== me.id && !p.prot) tint = myM >= p.m * ER ? 1 : p.m >= myM * ER ? -1 : 0;
+      const st = S.pstate.get(p.id);
+      playerBlobs(p, tint, now, 1, st);
+      // wipe the fog and leave a rivulet – filled in along the whole way since last frame
+      if (st) {
+        const W = S.cfg.WORLD, r = rad(p.m), riv = Math.max(4, r * 0.42);
+        if (st.sx === undefined) { st.sx = p.x; st.sy = p.y; }
+        const dx = wd(p.x - st.sx, W), dy = wd(p.y - st.sy, W), d = Math.hypot(dx, dy);
+        const n = d > 400 ? 1 : Math.min(48, Math.max(1, Math.ceil(d / (riv * 0.5))));
+        for (let i = 1; i <= n; i++) {
+          const k = d > 400 ? 1 : i / n, x = wrap(st.sx + dx * k, W), y = wrap(st.sy + dy * k, W);
+          pushStamp(x, y, r * 0.7, 0);
+          pushStamp(x, y, riv, 1);
+        }
+        st.sx = p.x; st.sy = p.y;
+      }
+      if (p.dash && Math.random() < 0.5) {   // dash spray
+        const r = rad(p.m), side = Math.random() < 0.5 ? -1 : 1, a = p.a + Math.PI + side * (0.5 + Math.random() * 0.5);
+        S.fx.push({ k: 'spl', x: p.x + Math.sin(p.a + side * 1.4) * r * 0.8, y: p.y + Math.cos(p.a + side * 1.4) * r * 0.8,
+          vx: Math.sin(a) * 120, vy: Math.cos(a) * 120, r: r * (0.08 + Math.random() * 0.08), t0: rt, dur: 0.35 });
+      }
+    }
+    // effects
+    for (let i = S.fx.length - 1; i >= 0; i--) {
+      const f = S.fx[i];
+      const e = (rt - f.t0) / f.dur;
+      if (e >= 1 || e < -2) { S.fx.splice(i, 1); continue; }
+      const t = Math.max(0, e);
+      if (f.k === 'abs') {
+        const target = byId.get(f.to);
+        if (!target) { pushBlob(f.x, f.y, f.r * PELLET_VIS * (1 - t), 0); continue; }
+        const ease = t * t * (3 - 2 * t);
+        const x = f.x + wd(target.x - f.x, W) * ease, y = f.y + wd(target.y - f.y, W) * ease;
+        if (f.player) playerBlobs({ ...f.player, x, y }, 0, now, 1 - t * 0.7);
+        else pushBlob(x, y, f.r * PELLET_VIS * (1 - 0.5 * t), 0);
+      } else if (f.k === 'fade') pushBlob(f.x, f.y, f.r * PELLET_VIS * (1 - t), 0);
+      else if (f.k === 'evap') playerBlobs(f.player, 0, now, Math.max(0.02, 1 - t));
+      else if (f.k === 'spl') {
+        const tt = t * f.dur, d = (1 - Math.exp(-7 * tt)) / 7;
+        pushBlob(f.x + f.vx * d, f.y + f.vy * d, f.r * (1 - t * 0.6), 0);
+      }
+    }
+
+    renderer.render({
+      dt, time: now % 3600, W, camX: cam.x, camY: cam.y, anchorX: view.ax, anchorY: view.ay, upp: cam.upp,
+      blobs, nBlobs, stamps, nStamps, off: bgOff, rain: rainLevel, flash, theme
+    });
+
+    drawOverlay(players, me, now);
+
+    if (session && nowMs - lastView > 1000) {
+      lastView = nowMs;
+      session.send({ t: 'view', hw: Math.round(hwU + 300), hh: Math.round(hhU + 300), oy: Math.round((view.h / 2 - view.ay) * cam.upp) });
+    }
+    if (session && !session.local && nowMs - lastPing > 2000) { lastPing = nowMs; session.send({ t: 'ping', c: nowMs }); }
+    if (nowMs - lastHud > 100) { lastHud = nowMs; updateHud(me); }
+    if (nowMs - lastMini > 200) { lastMini = nowMs; drawMini(); updateBoard(); }
+  }
+
+  // ------------------------------------------------------------------ 2D overlay
+  function drawOverlay(players, me, now) {
+    const W = S.cfg.WORLD;
+    ui.clearRect(0, 0, view.w, view.h);
+    ui.textAlign = 'center';
+    ui.textBaseline = 'middle';
+    for (const p of players) {
+      if ((me && p.id === me.id) || p.npc) continue;
+      const sx = wd(p.x - cam.x, W) / cam.upp + view.ax, sy = wd(p.y - cam.y, W) / cam.upp + view.ay;
+      const rp = rad(p.m) / cam.upp;
+      if (sx < -100 || sy < -100 || sx > view.w + 100 || sy > view.h + 100) continue;
+      const fs = Math.max(11, Math.min(26, rp * 0.42));
+      ui.font = `600 ${fs}px ui-rounded, "Segoe UI", system-ui, sans-serif`;
+      const y = rp < 22 ? sy + rp + fs * 0.9 : sy;
+      ui.lineWidth = 3; ui.strokeStyle = 'rgba(0,0,0,.55)'; ui.fillStyle = 'rgba(255,255,255,.92)';
+      const n = nameOf(p.id);
+      ui.strokeText(n, sx, y); ui.fillText(n, sx, y);
+    }
+    if (!me) return;
+    const sx = wd(me.x - cam.x, W) / cam.upp + view.ax, sy = wd(me.y - cam.y, W) / cam.upp + view.ay;
+    // steering hint
+    const ang = input.steer * S.cfg.MAX_ANGLE, rr = rad(me.m) / cam.upp + 26;
+    ui.fillStyle = 'rgba(200,235,255,.35)';
+    ui.beginPath(); ui.arc(sx + Math.sin(ang) * rr, sy + Math.cos(ang) * rr, 3.5, 0, Math.PI * 2); ui.fill();
+    // arrows to rain showers
+    for (const rn of S.rains) {
+      const k = rainIntensity(rn, S.renderT);
+      if (k <= 0) continue;
+      const dx = wd(rn.x - me.x, W), dy = wd(rn.y - me.y, W), d = Math.hypot(dx, dy);
+      if (d < rn.r * 0.8) continue;
+      const tx = sx + dx / cam.upp, ty = sy + dy / cam.upp;
+      if (tx > 40 && ty > 40 && tx < view.w - 40 && ty < view.h - 40) continue;
+      const a = Math.atan2(dy, dx);
+      const ex = Math.cos(a), ey = Math.sin(a);
+      const m = 46;
+      const s = Math.min((ex > 0 ? view.w - m - sx : sx - m) / Math.abs(ex || 1e-6), (ey > 0 ? view.h - m - sy : sy - m) / Math.abs(ey || 1e-6));
+      const ax = sx + ex * s, ay = sy + ey * s;
+      ui.save(); ui.translate(ax, ay);
+      ui.globalAlpha = 0.55 + 0.35 * Math.sin(now * 4);
+      ui.rotate(a);
+      ui.fillStyle = '#9fdcff';
+      ui.beginPath(); ui.moveTo(16, 0); ui.lineTo(-8, -10); ui.lineTo(-3, 0); ui.lineTo(-8, 10); ui.closePath(); ui.fill();
+      ui.restore();
+      ui.globalAlpha = 0.9; ui.font = '600 12px ui-rounded, "Segoe UI", system-ui, sans-serif'; ui.fillStyle = '#d6f0ff';
+      ui.fillText('☔ ' + Math.round(d / 10) + ' m', ax - ex * 28, ay - ey * 22);
+      ui.globalAlpha = 1;
+    }
+  }
+
+  function drawMini() {
+    const dpr = view.dpr || 1;
+    if (mini.width !== Math.round(mini.clientWidth * dpr) && mini.clientWidth) { mini.width = Math.round(mini.clientWidth * dpr); mini.height = Math.round(mini.clientHeight * dpr); }
+    const W = S.cfg.WORLD, w = mini.width, h = mini.height;
+    mctx.clearRect(0, 0, w, h);
+    const c = S.focus || { x: W / 2, y: W / 2 };
+    const map = (x, y) => [w / 2 + wd(x - c.x, W) / W * w, h / 2 + wd(y - c.y, W) / W * h];
+    for (const rn of S.rains) {
+      const k = rainIntensity(rn, S.renderT);
+      if (k <= 0) continue;
+      const [x, y] = map(rn.x, rn.y);
+      mctx.fillStyle = `rgba(110,190,255,${0.18 + 0.25 * k})`;
+      mctx.beginPath(); mctx.arc(x, y, rn.r / W * w, 0, Math.PI * 2); mctx.fill();
+    }
+    for (const [id, , m, x, y] of S.lb) {
+      if (id === S.meId) continue;
+      const [px, py] = map(x, y);
+      mctx.fillStyle = S.alive && m >= S.myMass * S.cfg.EAT_RATIO ? 'rgba(255,110,100,.9)' : 'rgba(210,225,240,.6)';
+      mctx.beginPath(); mctx.arc(px, py, Math.max(2, Math.sqrt(m) * 0.25 * w / 150), 0, Math.PI * 2); mctx.fill();
+    }
+    mctx.fillStyle = '#fff';
+    mctx.beginPath(); mctx.arc(w / 2, h / 2, 3.5 * w / 150, 0, Math.PI * 2); mctx.fill();
+  }
+
+  connect();
+  requestAnimationFrame(frame);
+  window.__rain = { get sound() { return Sound; }, S, cam, renderer, frame: () => frame(performance.now()), play, get session() { return session; } }; // handy for debugging in the console
+})();

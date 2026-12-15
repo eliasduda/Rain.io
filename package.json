@@ -1,0 +1,16 @@
+{
+  "name": "rain-io",
+  "version": "1.0.0",
+  "description": "Rain.io – multiplayer raindrop survival on an infinite pane of glass",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "license": "MIT"
+}

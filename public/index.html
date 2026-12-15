@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rain.io</title>
+<meta name="claude:search" content="A browser .io game in the style of agar.io where you steer a raindrop down an endless night-time window. Collect water droplets, absorb smaller drops, dodge bigger ones and chase rain showers to survive as long as possible. Rendered with WebGL water and glass shaders over blurred city bokeh.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💧</text></svg>">
+<script>
+  // Multiplayer server address. Leave empty to use the server that serves this page.
+  // If you upload only the /public folder to a static webspace, put your game server here, e.g.
+  //   window.RAIN_SERVER = 'wss://rain-io.example.com/ws';
+  // You can also pass it in the URL:  index.html?server=wss://rain-io.example.com/ws   (or ?offline=1)
+  window.RAIN_SERVER = '';
+</script>
+<style>
+  :root { --glass: rgba(18, 26, 40, 0.42); --line: rgba(255, 255, 255, 0.14); --txt: #e8f1ff; --dim: #9fb3cc; --acc: #7fd8ff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070d; color: var(--txt);
+    font-family: ui-rounded, "SF Pro Rounded", "Segoe UI", system-ui, -apple-system, sans-serif; user-select: none; -webkit-user-select: none; touch-action: none; }
+  #gl, #ui { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #ui { pointer-events: none; }
+  .panel { background: var(--glass); border: 1px solid var(--line); border-radius: 18px;
+    backdrop-filter: blur(14px) saturate(1.3); -webkit-backdrop-filter: blur(14px) saturate(1.3); box-shadow: 0 10px 40px rgba(0,0,0,.35); }
+  #hud { position: fixed; inset: 0; pointer-events: none; display: none; }
+  #hud.on { display: block; }
+  #stats { position: absolute; left: 16px; top: 14px; padding: 10px 16px 12px; min-width: 190px; }
+  #timer { font-size: 34px; font-weight: 700; letter-spacing: .5px; font-variant-numeric: tabular-nums; }
+  #timer small { font-size: 13px; color: var(--dim); font-weight: 500; margin-left: 6px; }
+  #water { position: relative; height: 12px; border-radius: 6px; background: rgba(255,255,255,.08); margin-top: 6px; overflow: hidden; }
+  #waterFill { position: absolute; left: 0; top: 0; bottom: 0; width: 30%; border-radius: 6px;
+    background: linear-gradient(90deg, #3aa0ff, #7fe6ff); transition: width .2s; }
+  #water.low #waterFill { background: linear-gradient(90deg, #ff5a4e, #ffa16b); animation: pulse .6s infinite alternate; }
+  @keyframes pulse { from { opacity: .55 } to { opacity: 1 } }
+  #waterTxt { font-size: 12px; color: var(--dim); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  #slip { font-size: 12px; color: #9fe8ff; margin-top: 4px; height: 0; opacity: 0; overflow: hidden; transition: opacity .25s, height .25s; }
+  #slip.on { opacity: 1; height: 16px; }
+  #board { position: absolute; right: 16px; top: 14px; width: 210px; padding: 10px 14px; font-size: 13px; }
+  #board h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--dim); font-weight: 600; }
+  #board ol { margin: 0; padding: 0; list-style: none; counter-reset: r; }
+  #board li { display: flex; justify-content: space-between; padding: 2px 0; counter-increment: r; }
+  #board li::before { content: counter(r) "."; color: var(--dim); width: 22px; flex: none; }
+  #board li .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #board li .v { font-variant-numeric: tabular-nums; color: var(--dim); margin-left: 8px; }
+  #board li.me { color: var(--acc); font-weight: 700; }
+  #board .online { margin-top: 6px; font-size: 11px; color: var(--dim); }
+  #dash { position: relative; height: 6px; border-radius: 3px; background: rgba(255,255,255,.08); margin-top: 8px; overflow: hidden; }
+  #dashFill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: rgba(255, 214, 107, .45); }
+  #dash.ready #dashFill { background: linear-gradient(90deg, #ffd36b, #fff1b8); }
+  #dashTxt { font-size: 12px; color: var(--dim); margin-top: 4px; }
+  #dashBtn { position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%); width: 74px; height: 74px; border-radius: 50%;
+    border: 1px solid var(--line); background: var(--glass); color: #ffd36b; font-size: 30px; pointer-events: auto; display: none;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); opacity: .45; touch-action: none; }
+  #dashBtn.ready { opacity: 1; box-shadow: 0 0 22px rgba(255, 211, 107, .35); }
+  @media (pointer: coarse) { #dashBtn { display: block; } }
+  #feed { position: absolute; left: 16px; bottom: 16px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+  #feed div { padding: 4px 10px; border-radius: 10px; background: rgba(10,16,28,.45); transition: opacity 1s; }
+  #banner { position: absolute; left: 50%; top: 18px; transform: translateX(-50%); padding: 8px 18px; font-size: 15px; font-weight: 600;
+    opacity: 0; transition: opacity .5s; white-space: nowrap; }
+  #banner.on { opacity: 1; }
+  #mini { position: absolute; right: 16px; bottom: 16px; width: 150px; height: 150px; border-radius: 14px; }
+  #mute { position: fixed; right: 16px; bottom: 176px; pointer-events: auto; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line);
+    background: var(--glass); color: var(--txt); font-size: 15px; cursor: pointer; display: none; }
+  #hud.on ~ #mute { display: block; }
+
+  .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 5; }
+  .overlay.hidden { display: none; }
+  .card { width: min(420px, 92vw); padding: 30px 30px 24px; text-align: center; }
+  h1 { margin: 0; font-size: 58px; letter-spacing: -1px; font-weight: 800;
+    background: linear-gradient(180deg, #ffffff 10%, #8fd6ff 90%); -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 4px 14px rgba(110, 200, 255, .35)); }
+  h1 span { font-size: 40px; }
+  .tag { color: var(--dim); margin: 6px 0 22px; font-size: 15px; line-height: 1.4; }
+  input { width: 100%; padding: 13px 16px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0,0,0,.28); color: var(--txt);
+    font-size: 17px; outline: none; text-align: center; font-family: inherit; user-select: text; -webkit-user-select: text; }
+  input:focus { border-color: var(--acc); }
+  button.big { margin-top: 12px; width: 100%; padding: 13px; font-size: 18px; font-weight: 700; border: none; border-radius: 12px; cursor: pointer; color: #04202e;
+    background: linear-gradient(180deg, #9ee6ff, #45b4f0); box-shadow: 0 6px 22px rgba(69,180,240,.35); font-family: inherit; }
+  button.big:hover { filter: brightness(1.08); }
+  #scenery { display: flex; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--dim); }
+  #scenery span { margin-right: auto; }
+  #scenery button { border: 1px solid var(--line); background: rgba(0,0,0,.22); color: var(--txt); border-radius: 10px; padding: 7px 10px;
+    font: inherit; font-size: 13px; cursor: pointer; }
+  #scenery button.on { border-color: var(--acc); background: rgba(127, 216, 255, .18); }
+  .help { margin-top: 18px; font-size: 13px; color: var(--dim); line-height: 1.6; text-align: left; }
+  .help b { color: var(--txt); font-weight: 600; }
+  .status { margin-top: 14px; font-size: 12px; color: var(--dim); }
+  .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #888; margin-right: 6px; vertical-align: 1px; }
+  .status.online .dot { background: #4fe39a; box-shadow: 0 0 8px #4fe39a; }
+  .status.offline .dot { background: #ffb34f; }
+  .deadStats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 18px 0 6px; }
+  .deadStats div { background: rgba(0,0,0,.22); border-radius: 12px; padding: 10px; }
+  .deadStats b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+  .deadStats span { font-size: 12px; color: var(--dim); }
+  #deadTitle { font-size: 30px; font-weight: 800; margin: 0; }
+  #deadSub { color: var(--dim); margin-top: 4px; }
+  .newbest { color: #ffd36b; font-weight: 700; margin-top: 6px; min-height: 20px; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 30px; font-size: 18px; }
+  @media (max-width: 640px) {
+    #board { width: 150px; font-size: 11px; padding: 8px 10px; }
+    #stats { min-width: 140px; padding: 8px 12px; }
+    #timer { font-size: 26px; }
+    #mini { width: 100px; height: 100px; }
+    #mute { bottom: 124px; }
+    h1 { font-size: 46px; }
+  }
+  @media (max-width: 430px) {
+    #board { top: auto; bottom: 14px; right: auto; left: 16px; width: 140px; }
+    #lb li:nth-child(n+6) { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ui"></canvas>
+
+<div id="hud">
+  <div id="stats" class="panel">
+    <div id="timer">0:00<small>alive</small></div>
+    <div id="water"><div id="waterFill"></div></div>
+    <div id="waterTxt">💧 30 water</div>
+    <div id="dash"><div id="dashFill"></div></div>
+    <div id="dashTxt">⚡ Dash ready – Shift</div>
+    <div id="slip">💨 Riding a trail – faster</div>
+  </div>
+  <button id="dashBtn" title="Dash">⚡</button>
+  <div id="board" class="panel"><h3>Longest alive</h3><ol id="lb"></ol><div class="online" id="onlineTxt"></div></div>
+  <div id="feed"></div>
+  <div id="banner" class="panel"></div>
+  <canvas id="mini" class="panel"></canvas>
+</div>
+<button id="mute" title="Sound (M)">🔊</button>
+
+<div id="menu" class="overlay">
+  <div class="card panel">
+    <h1><span>💧</span>Rain.io</h1>
+    <div class="tag">You are a raindrop running down an endless window.<br>Collect water. Absorb smaller drops. Don't dry out.</div>
+    <input id="name" maxlength="16" placeholder="Your drop's name" autocomplete="off" spellcheck="false">
+    <button id="play" class="big">Fall</button>
+    <div id="scenery"><span>Scenery</span><button data-t="forest">🌲 Rainy forest</button><button data-t="city">🌃 Night city</button></div>
+    <div class="help">
+      <b>Steer</b> with the mouse (or A / D, ← / →, or touch).<br>
+      <b>Dash</b> with Shift (or Space): a burst of speed that costs water, then a 4 s cooldown.<br>
+      <b>Water</b> makes you surge forward; without it you stick to the glass. You keep leaking – run dry and you evaporate.<br>
+      <b>Trails</b> – slip into the thin wet line another drop left and you glide faster on less water.<br>
+      <b>Green</b> drops are smaller – absorb them. <b>Red</b> drops are bigger – flee.<br>
+      <b>☔ Showers</b> drop fresh water somewhere on the glass. Follow the arrows!
+    </div>
+    <div id="status" class="status"><span class="dot"></span><span id="statusTxt">Connecting…</span></div>
+  </div>
+</div>
+
+<div id="dead" class="overlay hidden">
+  <div class="card panel">
+    <div id="deadTitle">You evaporated</div>
+    <div id="deadSub"></div>
+    <div class="deadStats">
+      <div><b id="dTime">0:00</b><span>survived</span></div>
+      <div><b id="dBest">0:00</b><span>your best</span></div>
+      <div><b id="dPeak">0</b><span>peak water</span></div>
+      <div><b id="dKills">0</b><span>drops absorbed</span></div>
+    </div>
+    <div class="newbest" id="newBest"></div>
+    <button id="again" class="big">Fall again</button>
+  </div>
+</div>
+
+<div id="err"></div>
+
+<script src="shared/sim.js"></script>
+<script src="js/renderer.js"></script>
+<script src="js/client.js"></script>
+</body>
+</html>
