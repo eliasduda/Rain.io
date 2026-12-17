@@ -88,10 +88,13 @@
     font: inherit; font-size: 13px; cursor: pointer; opacity: .55; }
   #phoneOpts button.on { border-color: var(--acc); background: rgba(127, 216, 255, .18); opacity: 1; }
   #tiltNote { font-size: 11.5px; color: var(--dim); margin-top: 4px; text-align: right; min-height: 0; }
-  #scenery { display: flex; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--dim); }
+  #scenery { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--dim); }
   #scenery span { margin-right: auto; }
   #scenery button { border: 1px solid var(--line); background: rgba(0,0,0,.22); color: var(--txt); border-radius: 10px; padding: 7px 10px;
     font: inherit; font-size: 13px; cursor: pointer; }
+  #camFitRow { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 13px; color: var(--dim); }
+  #camFitRow input { flex: 1; accent-color: var(--acc); }
+  #sceneNote { font-size: 11.5px; color: var(--dim); margin-top: 4px; text-align: right; }
   #scenery button.on { border-color: var(--acc); background: rgba(127, 216, 255, .18); }
   .help { margin-top: 18px; font-size: 13px; color: var(--dim); line-height: 1.6; text-align: left; }
   .help b { color: var(--txt); font-weight: 600; }
@@ -152,7 +155,9 @@
     <button id="play" class="big">Fall</button>
     <div id="phoneOpts"><span>Phone</span><button id="tiltBtn">📱 Tilt to steer</button><button id="vibeBtn">💧 Vibration</button></div>
     <div id="tiltNote"></div>
-    <div id="scenery"><span>Scenery</span><button data-t="forest">🌲 Rainy forest</button><button data-t="city">🌃 Night city</button></div>
+    <div id="scenery"><span>Scenery</span><button data-t="forest">🌲 Forest</button><button data-t="city">🌃 City</button><button data-t="camera">📷 See-through</button></div>
+    <div id="camFitRow" style="display:none"><span>Camera zoom</span><input id="camFit" type="range" min="0.4" max="1.8" step="0.05"></div>
+    <div id="sceneNote"></div>
     <div class="help">
       <b>Goal:</b> gather as much water as you can – the board ranks drops by water.<br>
       <b>Steer</b> with the mouse, or A / D, ← / →. On a phone: tilt it left and right.<br>

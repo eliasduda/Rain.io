@@ -12,5 +12,5 @@ services:
         value: "10"
       - key: BOTS_MIN      # bots that always stay, however many people play
         value: "6"
-      - key: TICK          # 20 steps/s leaves headroom on the free 0.1-CPU instance
-        value: "20"
+      - key: TICK          # 25 steps/s: snappier than 20, still headroom on the free 0.1-CPU instance
+        value: "25"

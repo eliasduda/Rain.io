@@ -31,7 +31,10 @@ precision highp float;
 out vec4 o;
 uniform vec2 uSize, uScale, uMargin, uRes;
 uniform vec2 uOff[6];
-uniform float uTime, uRain, uTheme;
+uniform vec2 uTilt;                 // tilt parallax: the whole scene shifts against the phone's tilt
+uniform float uTime, uRain, uTheme; // theme: 0 night city, 1 forest, 2 phone camera
+uniform sampler2D uVid;
+uniform vec4 uVidXf;                // camera: uv = sp * xy + zw
 ${HASH}
 float vnoise(vec2 p){
   vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
@@ -269,6 +272,13 @@ void main(){
   vec2 fc = gl_FragCoord.xy;
   vec2 sp = vec2(fc.x, uSize.y - fc.y) / uScale - uMargin;   // css px, y down
   vec3 c;
+  if (uTheme > 1.5) {                 // see-through: what the back camera sees, behind the glass
+    vec2 uv = sp * uVidXf.xy + uVidXf.zw;
+    c = pow(texture(uVid, clamp(uv, 0.0, 1.0)).rgb, vec3(1.12)) * 0.93;
+    o = vec4(c, 1.0);
+    return;
+  }
+  sp += uTilt;
   if (uTheme > 0.5) {
     c = forest(sp) * (1.0 - 0.25 * uRain);
   } else {
@@ -488,6 +498,13 @@ void main(){
       this.vaoStamp = vao([[1, 16, 0]]);               // 4 floats per stamp
 
       this.trailSize = 2048;
+      // camera picture for the see-through scenery
+      this.vidTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.vidTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([60, 70, 70, 255]));
+      [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach(p => gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE));
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       this.trail = this.target(this.trailSize, this.trailSize, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.REPEAT);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.trail.fbo);
       gl.clearColor(0, 0, 0, 1);
@@ -638,7 +655,16 @@ void main(){
       gl.uniform2fv(u['uOff[0]'], f.off);
       gl.uniform1f(u.uTime, f.time);
       gl.uniform1f(u.uRain, f.rain);
-      gl.uniform1f(u.uTheme, f.theme === 'city' ? 0 : 1);
+      gl.uniform1f(u.uTheme, f.theme === 'city' ? 0 : f.theme === 'camera' ? 2 : 1);
+      gl.uniform2f(u.uTilt, f.tiltX || 0, f.tiltY || 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.vidTex);
+      if (f.theme === 'camera' && f.video && f.video.readyState >= 2 && f.video.videoWidth) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.video);
+      }
+      gl.uniform1i(u.uVid, 0);
+      const vx = f.vidXf || [0, 0, 0.5, 0.5];
+      gl.uniform4f(u.uVidXf, vx[0], vx[1], vx[2], vx[3]);
       gl.bindVertexArray(this.vaoFull);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 

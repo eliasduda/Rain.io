@@ -66,10 +66,12 @@
     TRAIL_BOOST: 0.6,       // running speed bonus in a fresh trail (+60 %)
     TRAIL_GLIDE: 0.85,      // even a resting drop slides at this × surge limit in a fresh trail
     TRAIL_SAVE: 0.5,        // water loss reduced by up to 50 % on wet glass
-    TRAIL_CATCH: 1.2,       // a trail within this many cells of your centre catches you...
-    TRAIL_HOLD: 2.6,        // ...and you keep riding it while it is within this many cells
-    TRAIL_BREAK: 0.75,      // steer this far (radians) away from the trail's direction...
-    TRAIL_BREAK_TIME: 0.35, // ...for this long to break out of it
+    TRAIL_CATCH: 1.2,       // a trail within this many cells of your centre speeds you up...
+    TRAIL_HOLD: 4,          // ...and keeps doing so while it is within this many cells (or about your radius, if bigger)
+    TRAIL_ALIGN: 0.8,       // only trails running roughly your way (radians) catch you – crossing one does nothing
+    TRAIL_GRACE: 0.25,      // seconds off the trail before the boost ends (no flicker over gaps)
+    TURN: 7,                // how fast small drops turn toward where you steer (rad/s)
+    MEANDER: 0.35,          // how much players' paths wander by themselves (bots wander fully)
     // runners: small drops that break loose by themselves, draw a trail, and stay at its end
     RUNNER_GAP_MIN: 1.5, RUNNER_GAP_MAX: 3.5,
     RUNNER_MAX: 6, RUNNER_PER_PLAYER: 2,
@@ -90,7 +92,7 @@
   const vMax = (m, c) => Math.min(c.V_CAP, c.V_MAX_BASE + c.V_MAX_K * Math.sqrt(m)); // surge limit
   const vMin = (m, c) => Math.min(vMax(m, c) * c.RUN_SPEED * c.CRAWL_CAP, c.V_MIN_BASE + c.V_MIN_K * m); // crawl
   const lossRate = (m, v, c) => (c.LOSS_BASE + c.LOSS_K * Math.pow(m, 1.5)) * (c.LOSS_STILL + (1 - c.LOSS_STILL) * v / 200);
-  const turnRate = m => 4.2 / (1 + m / 300);                              // big drops turn slower
+  const turnRate = (m, c) => c.TURN / (1 + m / 300);                      // big drops turn slower
   const rand = (a, b) => a + Math.random() * (b - a);
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const wrap = (v, s) => { v %= s; return v < 0 ? v + s : v; };
@@ -217,7 +219,7 @@
         a: 0, steer: 0, alive: true, spawnT: this.t, prot: 0, peak: m,
         kills: 0, beadAcc: 0, beadDist: 0, think: 0, skill: 1, wander: 0,
         v: vMax(m, c) * 0.6, run: 1, gain: 0, dashUntil: 0, dashReady: 0, dist: 0, ph: rand(0, 6.28),
-        lock: false, trailAng: 0, tws: 0, breakT: 0, unlockUntil: 0
+        lock: false, tws: 0, offT: 0
       };
     }
 
@@ -442,29 +444,26 @@
       // --- movement + water loss ---
       for (const p of this.players.values()) {
         const want = clamp(p.steer, -1, 1) * c.MAX_ANGLE;
-        // --- riding a trail: find the wettest line across the drop ---
+        // --- wet trails: running in someone else's trail makes you faster, it never steers you ---
+        // hysteresis: you have to be right on a trail to start riding it, but only leave it once it
+        // is clearly out from under your drop for a moment, so you can't jitter in and out
         const k = c.TRAIL_CELL, sx = Math.cos(p.a), sy = -Math.sin(p.a);
-        const span = p.lock ? c.TRAIL_HOLD : c.TRAIL_CATCH;
-        let bw = 0, bo = 0, bi = -1;
+        const span = p.lock ? Math.max(c.TRAIL_HOLD, p.r * 1.1 / k) : c.TRAIL_CATCH;
+        let bw = 0, bi = -1;
         for (let j = -4; j <= 4; j++) {
-          const o = span * j / 4, i = this.trailCell(p.x + sx * o * k, p.y + sy * o * k);
+          const i = this.trailCell(p.x + sx * span * j / 4 * k, p.y + sy * span * j / 4 * k);
           if (this.trailId[i] === p.id) continue;
           const w = Math.max(0, 1 - (this.t - this.trailT[i]) / c.TRAIL_LIFE);
-          if (w > bw + 0.02 || (w > bw - 0.02 && Math.abs(o) < Math.abs(bo))) { bw = Math.max(bw, w); bo = o; bi = i; }
+          if (w > bw) { bw = w; bi = i; }
         }
-        if (!p.lock && bw > 0.08 && this.t >= p.unlockUntil) { p.lock = true; p.trailAng = this.trailA[bi]; p.breakT = 0; }
-        if (p.lock) {
-          if (bw < 0.03) p.lock = false;                                      // the trail ends or has dried
-          else {
-            p.trailAng += angDiff(this.trailA[bi], p.trailAng) * (1 - Math.exp(-7 * dt));
-            // break out only on purpose: steer clearly away from the trail for a moment
-            p.breakT = Math.abs(angDiff(want, p.trailAng)) > c.TRAIL_BREAK ? p.breakT + dt : 0;
-            if (p.breakT > c.TRAIL_BREAK_TIME) { p.lock = false; p.unlockUntil = this.t + 0.8; }
-          }
+        if (!p.lock) {
+          if (bw > 0.08 && Math.abs(angDiff(this.trailA[bi], p.a)) < c.TRAIL_ALIGN) { p.lock = true; p.offT = 0; }
+        } else {
+          p.offT = bw >= 0.03 ? 0 : p.offT + dt;
+          if (p.offT > c.TRAIL_GRACE) p.lock = false;
         }
-        const tr = turnRate(p.m) * dt;
-        if (p.lock) p.a += clamp(angDiff(p.trailAng, p.a), -tr * 2, tr * 2);   // the groove turns you
-        else p.a += clamp(want - p.a, -tr, tr);
+        const tr = turnRate(p.m, c) * dt;
+        p.a += clamp(want - p.a, -tr, tr);
         p.tws += ((p.lock ? Math.max(bw, 0.4) : 0) - p.tws) * (1 - Math.exp(-5 * dt));   // smooth, no flicker
         const tw = p.tws;
         p.trailW = p.lock ? tw : 0;
@@ -482,9 +481,7 @@
         const v = p.v;
         // real drops never run straight: they wander left and right as the glass wets
         p.dist += v * dt;
-        let ang = p.a + (1 - tw) * (0.2 * Math.sin(p.dist / (p.r * 2.1) + p.ph) + 0.12 * Math.sin(p.dist / (p.r * 0.8) + p.ph * 2.3));
-        // in a groove: follow it and ease back onto its centre line
-        if (p.lock) ang = p.trailAng + clamp(Math.atan2(bo * k, Math.max(p.r, 14)), -0.5, 0.5);
+        let ang = p.a + (1 - tw) * (p.bot || p.npc ? 1 : c.MEANDER) * (0.2 * Math.sin(p.dist / (p.r * 2.1) + p.ph) + 0.12 * Math.sin(p.dist / (p.r * 0.8) + p.ph * 2.3));
         const mx = Math.sin(ang) * v * dt, my = Math.cos(ang) * v * dt;
         if (v > 45) this.wetLine(p.x, p.y, mx, my, p.id);                  // barely moving drops leave no line
         p.x = wrap(p.x + mx, W);

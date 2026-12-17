@@ -27,7 +27,17 @@
     renderT: 0, players: [], focus: null
   };
   const cam = { ux: 0, uy: 0, x: 0, y: 0, upp: 1, init: false, focusId: 0, blend: 1 };
-  const bgOff = new Array(12).fill(0);
+  const bgOff = new Array(12).fill(0), bgOffT = new Array(12).fill(0);
+  // tilt parallax: the whole scene moves against the tilt (PAR_PX at full tilt); nearer layers move less,
+  // so the forest or city seems to sit at different depths behind the glass
+  const PAR_PX = 30, PAR_DEPTH = [1.0, 0.85, 0.7, 0.5, 0.32, 0.18];
+  function parOff() {
+    for (let i = 0; i < 6; i++) {
+      bgOffT[i * 2] = bgOff[i * 2] + tilt.par.x * PAR_PX * (PAR_DEPTH[i] - 1);
+      bgOffT[i * 2 + 1] = bgOff[i * 2 + 1] + tilt.par.y * PAR_PX * (PAR_DEPTH[i] - 1);
+    }
+    return bgOffT;
+  }
   const PELLET_VIS = 1.45; // droplets are drawn a bit larger than their pickup radius for readability
   // background layers, back to front: [parallax x, parallax y, wrap period x, wrap period y]
   const LAYERS = [
@@ -39,11 +49,89 @@
     [0.34, 0.34, 240 * 256, 240 * 256]   // near bokeh
   ];
   let session = null;
-  let theme = store.get('rainio.theme') === 'city' ? 'city' : 'forest';
-  function setTheme(t) {
-    theme = t; store.set('rainio.theme', t);
+  // ------------------------------------------------------------------ see-through: the phone camera behind the glass
+  // Goal: the picture lines up with what you would see if the phone were a pane of glass. Held at
+  // ~30 cm, a phone screen covers only ~12° of your view, while a main camera sees ~55° across in
+  // portrait, so we zoom in. Asking for zoom (instead of cropping ourselves) lets phones with several
+  // back cameras switch to the telephoto lens on their own, which keeps the picture sharp.
+  const Cam = {
+    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+    touch: matchMedia('(pointer: coarse)').matches,
+    video: null, stream: null, track: null, zoom: 1, mirror: false,
+    fit: Math.max(0.4, Math.min(1.8, +store.get('rainio.camFit') || 1)),
+    VIEW_CM: 30,                                    // assumed distance from eye to phone
+    TAN_SHORT: Math.tan(28.5 * Math.PI / 180),      // a typical main camera: ~57° across its short side...
+    TAN_LONG: Math.tan(36 * Math.PI / 180),         // ...and ~72° across its long side
+    /** Half-width of the screen as seen from the eye, as a tangent. CSS px ≈ 1/160 inch on phones. */
+    screenTan() { return (innerWidth / 160 * 2.54) / 2 / this.VIEW_CM / this.fit; },
+    async start() {
+      if (this.stream) return true;
+      if (!this.supported) return false;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1920 }, frameRate: { ideal: 30 } } });
+        this.stream = stream; this.track = stream.getVideoTracks()[0];
+        const st = this.track.getSettings ? this.track.getSettings() : {};
+        this.mirror = st.facingMode === 'user' || (!this.touch && st.facingMode !== 'environment');
+        const v = this.video = document.createElement('video');
+        v.playsInline = true; v.muted = true; v.srcObject = stream;
+        await v.play();
+        await this.applyZoom();
+        return true;
+      } catch (e) { console.warn('camera unavailable', e); this.stop(); return false; }
+    },
+    async applyZoom() {
+      this.zoom = 1;
+      const caps = this.track && this.track.getCapabilities ? this.track.getCapabilities() : {};
+      if (!this.touch || !caps.zoom) return;
+      const want = this.TAN_SHORT / this.screenTan();
+      const z = Math.max(caps.zoom.min, Math.min(caps.zoom.max, want));
+      try { await this.track.applyConstraints({ advanced: [{ zoom: z }] }); } catch (_) {}
+      const got = this.track.getSettings().zoom;
+      this.zoom = got || z;
+    },
+    stop() {
+      if (this.stream) this.stream.getTracks().forEach(t => t.stop());
+      this.stream = this.track = null;
+      if (this.video) { this.video.srcObject = null; this.video = null; }
+    },
+    /** Maps screen css px to video uv: [sx, sy, ox, oy] with uv = sp * s + o. */
+    xform(w, h) {
+      const v = this.video;
+      if (!v || !v.videoWidth) return [0, 0, 0.5, 0.5];
+      const vw = v.videoWidth, vh = v.videoHeight;
+      const cover = Math.min(vw / w, vh / h);                      // video px per css px when just filling the screen
+      let k = cover;
+      if (this.touch) {
+        const camTan = (vw < vh ? this.TAN_SHORT : this.TAN_LONG) / this.zoom;
+        k = Math.min(cover, (this.screenTan() * vw) / (camTan * w)); // whatever zoom the camera couldn't do, we crop
+      }
+      const sx = (this.mirror ? -k : k) / vw, sy = k / vh;
+      return [sx, sy, 0.5 - sx * w / 2, 0.5 - sy * h / 2];
+    }
+  };
+
+  let theme = ['city', 'camera'].includes(store.get('rainio.theme')) ? store.get('rainio.theme') : 'forest';
+  function markTheme(t) {
     document.querySelectorAll('#scenery button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
+    $('camFitRow').style.display = t === 'camera' && Cam.touch ? '' : 'none';
   }
+  async function setTheme(t) {
+    $('sceneNote').textContent = '';
+    if (t === 'camera') {
+      markTheme('camera');
+      if (!(await Cam.start())) {
+        $('sceneNote').textContent = !window.isSecureContext ? 'The camera needs an https address.' : 'No camera access – back to the forest.';
+        t = 'forest';
+      }
+    } else Cam.stop();
+    theme = t; store.set('rainio.theme', t);
+    markTheme(t);
+  }
+  if (!Cam.supported) document.querySelector('#scenery [data-t="camera"]').style.display = 'none';
+  $('camFit').value = Cam.fit;
+  $('camFit').addEventListener('input', () => { Cam.fit = +$('camFit').value; store.set('rainio.camFit', Cam.fit); });
+  $('camFit').addEventListener('change', () => Cam.applyZoom());
   document.querySelectorAll('#scenery button').forEach(b => b.addEventListener('click', () => setTheme(b.dataset.t)));
   setTheme(theme);
 
@@ -152,6 +240,13 @@
   function onSnap(m) {
     const now = performance.now() / 1000;
     const off = m.st - now;
+    // stay ~1.8 snapshots behind the server: as little lag as possible without running out of snapshots
+    if (S.lastSt && session && !session.local) {
+      const gap = Math.min(0.25, Math.max(0.01, m.st - S.lastSt));
+      S.snapGap = S.snapGap ? S.snapGap + (gap - S.snapGap) * 0.05 : gap;
+      S.delay = Math.min(0.13, Math.max(0.055, S.snapGap * 1.8 + 0.01));
+    }
+    S.lastSt = m.st;
     if (S.offset === null || off > S.offset || Math.abs(off - S.offset) > 1) S.offset = off;
     else S.offset += (off - S.offset) * 0.02;
     const pm = new Map();
@@ -282,7 +377,7 @@
   // ------------------------------------------------------------------ tilt steering (phones, portrait)
   const isTouch = matchMedia('(pointer: coarse)').matches;
   const tilt = {
-    on: isTouch && store.get('rainio.tilt') !== '0', seen: false, raw: 0, steer: 0,
+    on: isTouch && store.get('rainio.tilt') !== '0', seen: false, raw: 0, pitch: 0, rest: null, steer: 0, par: { x: 0, y: 0 },
     active() { return this.on && this.seen; },
     listen() {
       if (this.listening) return;
@@ -293,6 +388,7 @@
         const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
         // portrait: gamma is the left/right tilt; (landscape just in case: beta)
         this.raw = ang === 90 ? e.beta : (ang === 270 || ang === -90) ? -e.beta : ang === 180 ? -e.gamma : e.gamma;
+        this.pitch = e.beta == null ? 0 : (ang === 0 ? e.beta : ang === 180 ? -e.beta : (ang === 90 ? -e.gamma : e.gamma));
       });
     },
     /** Ask for sensor access (iOS needs this inside a tap) and start listening. */
@@ -307,11 +403,18 @@
       setTimeout(() => { if (this.on && !this.seen) { this.missing = true; updatePhoneOpts(); } }, 1500);
     },
     update(dt) {
-      // ±28° of tilt is full steering, with a small dead zone so a steady hand runs straight
-      let g = this.raw, dead = 2.5;
+      // ±20° of tilt is full steering, with a small dead zone so a steady hand runs straight
+      let g = this.raw, dead = 1.8;
       g = Math.abs(g) < dead ? 0 : (g - Math.sign(g) * dead);
-      const target = Math.max(-1, Math.min(1, g / 25));
-      this.steer += (target - this.steer) * (1 - Math.exp(-dt * 14));
+      const target = Math.max(-1, Math.min(1, g / 18));
+      this.steer += (target - this.steer) * (1 - Math.exp(-dt * 25));
+      // parallax: how far the phone is tilted from how you usually hold it (that rest pose drifts slowly)
+      if (!this.seen) return;
+      if (this.rest == null) this.rest = this.pitch;                 // first reading = how you hold the phone
+      this.rest += (this.pitch - this.rest) * (1 - Math.exp(-dt * 0.25));
+      const px = Math.max(-1, Math.min(1, this.raw / 30)), py = Math.max(-1, Math.min(1, ((this.pitch || 0) - this.rest) / 30));
+      this.par.x += (px - this.par.x) * (1 - Math.exp(-dt * 10));
+      this.par.y += (py - this.par.y) * (1 - Math.exp(-dt * 10));
     }
   };
 
@@ -342,7 +445,7 @@
   $('tiltBtn').onclick = () => { tilt.on = !tilt.on; store.set('rainio.tilt', tilt.on ? '1' : '0'); if (tilt.on) tilt.enable(); updatePhoneOpts(); };
   $('vibeBtn').onclick = () => { Haptics.on = !Haptics.on; store.set('rainio.vibe', Haptics.on ? '1' : '0'); updatePhoneOpts(); Haptics.buzz(12); };
   updatePhoneOpts();
-  if (tilt.on) tilt.listen();
+  if (isTouch) tilt.listen();        // tilt data also drives the background parallax
 
 
   function computeSteer(me, sx, sy) {
@@ -357,8 +460,8 @@
 
   function sendInput(now) {
     if (!session || !S.alive) return;
-    if (Math.abs(input.steer - input.lastSent) > 0.02 || now - input.lastSendT > 250) {
-      if (now - input.lastSendT < 45) return;
+    if (Math.abs(input.steer - input.lastSent) > 0.015 || now - input.lastSendT > 250) {
+      if (now - input.lastSendT < 28) return;
       session.send({ t: 'in', s: Math.round(input.steer * 1000) / 1000 });
       input.lastSent = input.steer; input.lastSendT = now;
     }
@@ -860,7 +963,9 @@
 
     renderer.render({
       dt, time: now % 3600, W, camX: cam.x, camY: cam.y, anchorX: view.ax, anchorY: view.ay, upp: cam.upp,
-      blobs, nBlobs, stamps, nStamps, off: bgOff, rain: rainLevel, flash, theme
+      blobs, nBlobs, stamps, nStamps, off: parOff(), rain: rainLevel, flash, theme,
+      tiltX: tilt.par.x * PAR_PX, tiltY: tilt.par.y * PAR_PX,
+      video: theme === 'camera' ? Cam.video : null, vidXf: theme === 'camera' ? Cam.xform(view.w, view.h) : null
     });
 
     drawOverlay(players, me, now);
@@ -949,5 +1054,5 @@
 
   connect();
   requestAnimationFrame(frame);
-  window.__rain = { tilt, input, get sound() { return Sound; }, S, cam, renderer, frame: () => frame(performance.now()), play, get session() { return session; } }; // handy for debugging in the console
+  window.__rain = { tilt, input, Cam, get sound() { return Sound; }, S, cam, renderer, frame: () => frame(performance.now()), play, get session() { return session; } }; // handy for debugging in the console
 })();
