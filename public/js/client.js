@@ -222,6 +222,7 @@
         break;
       case 'joined':
         S.meId = m.id; S.alive = true; S.joinedAt = performance.now(); S.myMass = S.cfg.START_MASS;
+        cam.snap = true;                         // jump straight to the new drop instead of gliding over
         break;
       case 's': onSnap(m); break;
       case 'lb':
@@ -492,11 +493,23 @@
     }
     const name = $('name').value.trim();
     store.set('rainio.name', name);
-    session.send({ t: 'join', name });
     $('menu').classList.add('hidden');
     $('dead').classList.add('hidden');
-    $('hud').classList.add('on');
     document.activeElement && document.activeElement.blur();
+    const join = () => session.send({ t: 'join', name });
+    if (!window.RainIntro || !RainIntro.supported || qs.has('nointro') || RainIntro.running) {
+      join(); $('hud').classList.add('on'); return;
+    }
+    // the drop falls out of the sky and lands on the window – we join the game the moment it lands
+    S.introHold = true;
+    RainIntro.play({
+      night: theme === 'city',
+      endPx: 0.0306 * Math.sqrt(view.w * view.h),          // the drop's on-screen size in the game, to match
+      onImpact: () => { join(); Haptics.buzz([12, 40, 28]); },
+      ready: () => S.alive && !!S.meId && S.snaps.some(sn => sn.pm.has(S.meId)),
+      onDone: () => { S.introHold = false; S.introAt = performance.now(); $('hud').classList.add('on'); },
+      sound: { start: d => Sound.introWind(d), impact: () => Sound.splat() }
+    });
   }
   function showMenu() { $('menu').classList.remove('hidden'); $('dead').classList.add('hidden'); }
   function onDead(m) {
@@ -693,7 +706,32 @@
       g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.35, t + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
       s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 0.55);
     },
-    death() { this.tone(520, 90, 0.7, 0.15, 'triangle'); }
+    death() { this.tone(520, 90, 0.7, 0.15, 'triangle'); },
+    /** Intro: wind rising as the drop falls... */
+    introWind(dur) {
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+      s.buffer = this.noise; s.loop = true; f.type = 'lowpass'; f.Q.value = 0.8;
+      f.frequency.setValueAtTime(250, t); f.frequency.exponentialRampToValueAtTime(2400, t + dur);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + dur * 0.85);
+      s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + dur + 1);
+      this.wind = { s, g };
+    },
+    /** ...and the splat when it hits the glass. */
+    splat() {
+      if (this.wind && this.ctx) {
+        const t = this.ctx.currentTime, g = this.wind.g.gain;
+        g.cancelScheduledValues(t); g.setValueAtTime(Math.max(0.0001, g.value), t); g.exponentialRampToValueAtTime(0.0001, t + 0.06);
+        this.wind.s.stop(t + 0.1); this.wind = null;
+      }
+      this.tone(150, 55, 0.4, 0.32);
+      this.tone(1100, 2300, 0.08, 0.07);
+      if (!this.ctx || this.muted || paused) return;
+      const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+      s.buffer = this.noise; f.type = 'highpass'; f.frequency.value = 1800;
+      g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+      s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + 0.2);
+    }
   };
 
   // ------------------------------------------------------------------ frame building
@@ -862,11 +900,15 @@
   function frame(nowMs) {
     requestAnimationFrame(frame);
     checkPause();
-    if (paused) { lastFrame = nowMs; return; }
+    if (paused) { lastFrame = nowMs; $('paused').classList.toggle('on', S.alive && !(window.RainIntro && RainIntro.running)); return; }
     const dt = Math.min(0.1, Math.max(0, (nowMs - lastFrame) / 1000));
     lastFrame = nowMs;
     if (innerWidth !== view.w || innerHeight !== view.h) resize();
     if (session) session.update(dt);
+    if (window.RainIntro && RainIntro.opaque) return;      // the intro covers everything – save the GPU
+    // after the intro the drop sits in the middle of the screen, then eases up to its usual place
+    const ia = S.introHold ? 1 : S.introAt ? Math.max(0, 1 - (nowMs - S.introAt) / 1400) : 0;
+    view.ay = view.h * (0.32 + 0.18 * ia * ia * (3 - 2 * ia));
 
     const now = nowMs / 1000;
     const W = S.cfg.WORLD;
@@ -894,6 +936,10 @@
     if (focus) {
       S.focus = focus;
       if (!cam.init) { cam.ux = focus.x; cam.uy = focus.y; cam.init = true; cam.focusId = focus.id; }
+      if (cam.snap && focus.id === S.meId) {             // just joined: be right there, with a little splash
+        cam.snap = false; cam.ux = focus.x; cam.uy = focus.y; cam.focusId = focus.id; cam.blend = 1; cam.snapZoom = true;
+        const r = rad(focus.m); splash(focus.x, focus.y, r * 0.5, rt); splash(focus.x, focus.y, r * 0.35, rt);
+      }
       if (cam.focusId !== focus.id) { cam.focusId = focus.id; cam.blend = 0; }
       cam.blend = Math.min(1, cam.blend + dt * 0.8);
       const k = cam.blend >= 1 ? 1 : 1 - Math.exp(-dt * (2 + cam.blend * 10));
@@ -905,7 +951,8 @@
       const fst = S.pstate.get(focus.id);
       let target = baseUpp * Math.pow(Math.max(r, 18) / 20, 0.45) * (1 + 0.22 * Math.min(1, (fst ? fst.spd : 0) / 450));
       target = Math.min(target, 3200 / Math.max(view.w, view.h));
-      cam.upp += (target - cam.upp) * (1 - Math.exp(-dt * 2));
+      cam.upp += (target - cam.upp) * (cam.snapZoom ? 1 : 1 - Math.exp(-dt * 2));
+      cam.snapZoom = false;
       LAYERS.forEach(([px, py, perX, perY], i) => {
         bgOff[i * 2] = (bgOff[i * 2] + (cam.ux - ox) / cam.upp * px) % perX;
         bgOff[i * 2 + 1] = (bgOff[i * 2 + 1] + (cam.uy - oy) / cam.upp * py) % perY;

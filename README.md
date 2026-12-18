@@ -11,12 +11,14 @@ rain-io/
    ├─ shared/sim.js       game rules. The server uses it, and so does the browser in offline mode.
    └─ js/renderer.js      WebGL2 glass, water and bokeh shaders
       js/client.js        networking, interpolation, input, HUD, sound
+      js/intro.js         the opening shot: a raindrop falls out of the sky onto the window
 ```
 
 ## How it plays
 
 | | |
 |---|---|
+| **Intro** | Pressing Fall plays a short shot (about 3.5 s): your raindrop forms inside a cloud, falls out of its base over fields far below, then the camera swings round behind a window, the glass rushes past the lens and the drop splats onto it. The drop stays in the middle of the screen the whole time; only the camera moves. You join the game the moment it lands, and the camera pulls back until the drop is game-sized. City scenery gets a night version with street lights. Tap, click, Space or Enter skips to the landing. Add `?nointro` to the address to switch it off. |
 | **Goal** | Drink as much water as you can. The leaderboard and the big HUD number show **water drunk**: everything you have swallowed since you spawned, droplets and absorbed drops alike. Your best is saved in the browser. |
 | **Size** | Your **size** is the water you still carry (shown under the score, and as the bar). It decides how fast you run, who you can swallow, how fast you leak and how wide your trail and the beads it leaves are. Leaking makes you shrink, but your score never goes down. |
 | **Steer** | Mouse (the drop heads toward the cursor, up to about 60° from straight down). Pressing **A/D** or **←/→** takes over at once; really moving the mouse takes it back. |
