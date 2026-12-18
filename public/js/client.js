@@ -28,9 +28,11 @@
   };
   const cam = { ux: 0, uy: 0, x: 0, y: 0, upp: 1, init: false, focusId: 0, blend: 1 };
   const bgOff = new Array(12).fill(0), bgOffT = new Array(12).fill(0);
-  // tilt parallax: the whole scene moves against the tilt (PAR_PX at full tilt); nearer layers move less,
-  // so the forest or city seems to sit at different depths behind the glass
-  const PAR_PX = 30, PAR_DEPTH = [1.0, 0.85, 0.7, 0.5, 0.32, 0.18];
+  // tilt parallax: as if the phone were a pane of glass turned in front of a scene that stays put.
+  // Tilting moves your eye sideways relative to the glass by about viewing distance × sin(tilt)
+  // (30 cm ≈ 1900 css px; we use ~60 % of that), so the far scene slides a long way against the
+  // tilt while nearer layers slide less – the forest or city gets real depth behind the glass
+  const PAR_PX = 1100, PAR_DEPTH = [1.0, 0.85, 0.7, 0.5, 0.32, 0.18];
   function parOff() {
     for (let i = 0; i < 6; i++) {
       bgOffT[i * 2] = bgOff[i * 2] + tilt.par.x * PAR_PX * (PAR_DEPTH[i] - 1);
@@ -49,6 +51,7 @@
     [0.34, 0.34, 240 * 256, 240 * 256]   // near bokeh
   ];
   let session = null;
+  let paused = false;           // tab hidden or not focused: the game and its sound stop
   // ------------------------------------------------------------------ see-through: the phone camera behind the glass
   // Goal: the picture lines up with what you would see if the phone were a pane of glass. Held at
   // ~30 cm, a phone screen covers only ~12° of your view, while a main camera sees ~55° across in
@@ -252,7 +255,7 @@
     const pm = new Map();
     for (const p of m.p) pm.set(p[0], p);
     S.snaps.push({ st: m.st, f: m.f, me: m.me, pm, a: m.a, r: m.r, applied: false });
-    if (m.me) { S.dashCd = m.dc || 0; S.dashCdAt = now; }
+    if (m.me) { S.dashCd = m.dc || 0; S.dashCdAt = now; S.drunk = m.w || 0; }
     if (S.snaps.length > 240) { const old = S.snaps.shift(); if (!old.applied) applyEvents(old, S.renderT); }
   }
 
@@ -402,17 +405,21 @@
       // no sensor data shortly after starting → keep steering by touch and say why
       setTimeout(() => { if (this.on && !this.seen) { this.missing = true; updatePhoneOpts(); } }, 1500);
     },
+    /** Tilt angle (degrees) → steering. A curve, not a line: the first ~10° only nudge the drop, so
+     *  you can run straight and make fine corrections; past that it turns harder, fully at 28°. */
+    curve(g) {
+      const x = Math.min(1, Math.max(0, (Math.abs(g) - 1.5) / (28 - 1.5)));
+      return Math.sign(g) * (0.25 * x + 0.75 * Math.pow(x, 2.5));
+    },
     update(dt) {
-      // ±20° of tilt is full steering, with a small dead zone so a steady hand runs straight
-      let g = this.raw, dead = 1.8;
-      g = Math.abs(g) < dead ? 0 : (g - Math.sign(g) * dead);
-      const target = Math.max(-1, Math.min(1, g / 18));
+      const target = this.curve(this.raw);
       this.steer += (target - this.steer) * (1 - Math.exp(-dt * 25));
       // parallax: how far the phone is tilted from how you usually hold it (that rest pose drifts slowly)
       if (!this.seen) return;
       if (this.rest == null) this.rest = this.pitch;                 // first reading = how you hold the phone
-      this.rest += (this.pitch - this.rest) * (1 - Math.exp(-dt * 0.25));
-      const px = Math.max(-1, Math.min(1, this.raw / 30)), py = Math.max(-1, Math.min(1, ((this.pitch || 0) - this.rest) / 30));
+      this.rest += (this.pitch - this.rest) * (1 - Math.exp(-dt * 0.2));
+      const D = Math.PI / 180, lim = v => Math.max(-0.6, Math.min(0.6, v));
+      const px = lim(Math.sin(this.raw * D)), py = lim(Math.sin(((this.pitch || 0) - this.rest) * D));
       this.par.x += (px - this.par.x) * (1 - Math.exp(-dt * 10));
       this.par.y += (py - this.par.y) * (1 - Math.exp(-dt * 10));
     }
@@ -424,7 +431,7 @@
   const Haptics = {
     ok: typeof navigator.vibrate === 'function', on: store.get('rainio.vibe') !== '0', last: 0,
     buzz(p) {
-      if (!this.ok || !this.on || document.hidden || (navigator.userActivation && !navigator.userActivation.hasBeenActive)) return;
+      if (!this.ok || !this.on || document.hidden || paused || (navigator.userActivation && !navigator.userActivation.hasBeenActive)) return;
       const now = performance.now();
       if (typeof p === 'number' && now - this.last < 40) return;
       this.last = now;
@@ -496,16 +503,17 @@
     S.alive = false; S.meId = 0;
     Sound.death();
     Haptics.buzz([35, 60, 90]);
-    const best = Math.max(+store.get('rainio.bestWater') || 0, 0);
-    const isBest = m.peak > best;
-    if (isBest) store.set('rainio.bestWater', m.peak);
+    const drunk = m.drunk || 0, best = Math.max(+store.get('rainio.bestDrunk') || 0, 0);
+    const isBest = drunk > best;
+    if (isBest) store.set('rainio.bestDrunk', drunk);
     $('deadTitle').textContent = m.by ? 'Absorbed!' : 'You evaporated';
     $('deadSub').textContent = m.by ? `${m.by} swallowed your drop.` : 'Your drop ran dry on the glass.';
     $('dTime').textContent = fmtTime(m.time);
-    $('dBest').textContent = Math.max(best, m.peak);
+    $('dBest').textContent = Math.max(best, drunk);
+    $('dDrunk').textContent = drunk;
     $('dPeak').textContent = m.peak;
     $('dKills').textContent = m.kills;
-    $('newBest').textContent = isBest && m.peak > S.cfg.START_MASS ? '★ New personal best!' : '';
+    $('newBest').textContent = isBest && drunk > 20 ? '★ New personal best!' : '';
     setTimeout(() => { if (!S.alive) $('dead').classList.remove('hidden'); }, 900);
   }
 
@@ -517,7 +525,7 @@
   function updateBoard() {
     const ext = S.lbAt ? (performance.now() - S.lbAt) / 1000 : 0;
     $('lb').innerHTML = S.lb.map(([id, , m]) =>
-      `<li class="${id === S.meId ? 'me' : ''}"><span class="n">${esc(nameOf(id))}</span><span class="v">💧 ${m}</span></li>`).join('');
+      `<li class="${id === S.meId ? 'me' : ''}"><span class="n">${esc(nameOf(id))}</span><span class="v">💧 ${m}</span></li>`).join('');   // m = water drunk
     $('onlineTxt').textContent = session && session.local ? 'offline practice · bots' : `${S.online} online` + (S.rtt ? ` · ${Math.round(S.rtt)} ms` : '');
   }
 
@@ -548,14 +556,15 @@
   function updateHud(me) {
     if (!S.alive) return;
     if (me) {
-      $('timer').innerHTML = Math.round(me.m) + '<small>water</small>';
+      $('timer').innerHTML = Math.round(S.drunk || 0) + '<small>water drunk</small>';
       S.myMass = me.m;
       const min = S.cfg.MIN_MASS;
       const pct = Math.max(0, Math.min(1, Math.log(me.m / min) / Math.log(400 / min)));
       $('waterFill').style.width = (pct * 100).toFixed(1) + '%';
       $('water').classList.toggle('low', me.m < min * 1.6);
       const rank = S.lb.findIndex(e => e[0] === S.meId);
-      $('waterTxt').textContent = me.m < min * 1.6 ? '💧 drying out!' : `⏱ ${fmtTime((performance.now() - S.joinedAt) / 1000)} alive` + (rank >= 0 ? ` · #${rank + 1}` : '');
+      $('waterTxt').textContent = me.m < min * 1.6 ? '💧 drying out – you slow down!'
+        : `size ${Math.round(me.m)} · ⏱ ${fmtTime((performance.now() - S.joinedAt) / 1000)}` + (rank >= 0 ? ` · #${rank + 1}` : '');
       const left = dashLeft(), cd = S.cfg.DASH_COOLDOWN || 4;
       $('dashFill').style.width = ((1 - left / cd) * 100).toFixed(1) + '%';
       $('dash').classList.toggle('ready', left <= 0.05);
@@ -640,6 +649,8 @@
       $('musicBtn').classList.toggle('off', !this.musicOn);
       $('mute').textContent = this.muted ? '🔇' : '🔊';
     },
+    suspend() { if (this.ctx && this.ctx.state === 'running') this.ctx.suspend(); },
+    resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
     toggleMusic() {
       this.musicOn = !this.musicOn;
       store.set('rainio.music', this.musicOn ? '1' : '0');
@@ -659,7 +670,7 @@
       this.bedGain.gain.setTargetAtTime(this.bedLevel(k), this.ctx.currentTime, 1.5);
     },
     tone(f0, f1, dur, vol, type) {
-      if (!this.ctx || this.muted) return;
+      if (!this.ctx || this.muted || paused) return;
       const t = this.ctx.currentTime, o = this.ctx.createOscillator(), g = this.ctx.createGain();
       o.type = type || 'sine';
       o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
@@ -675,7 +686,7 @@
     },
     gulp() { this.tone(180, 520, 0.18, 0.22); },
     whoosh() {
-      if (!this.ctx || this.muted) return;
+      if (!this.ctx || this.muted || paused) return;
       const t = this.ctx.currentTime, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
       s.buffer = this.noise; f.type = 'bandpass'; f.Q.value = 1.2;
       f.frequency.setValueAtTime(600, t); f.frequency.exponentialRampToValueAtTime(3200, t + 0.35);
@@ -826,8 +837,32 @@
   addEventListener('resize', resize);
   resize();
 
+  // the game and its sound only run while this tab is visible and focused: offline the world freezes,
+  // online the server world goes on (other people are still playing) but nothing plays here
+  function checkPause() {
+    const p = document.hidden || !document.hasFocus();
+    if (p === paused) return;
+    paused = p;
+    $('paused').classList.toggle('on', paused && S.alive);
+    if (paused) {
+      Sound.suspend(); checkPause.at = performance.now();
+      if (session && S.alive) { session.send({ t: 'in', s: 0 }); input.lastSent = 0; }   // online: run straight while away
+    }
+    else {
+      Sound.resume();
+      if (session && session.local && checkPause.at) S.joinedAt += performance.now() - checkPause.at;   // offline the clock stopped too
+    }
+    lastFrame = performance.now();
+  }
+  addEventListener('blur', checkPause);
+  addEventListener('focus', checkPause);
+  document.addEventListener('visibilitychange', checkPause);
+  $('paused').addEventListener('pointerdown', () => { window.focus(); checkPause(); });
+
   function frame(nowMs) {
     requestAnimationFrame(frame);
+    checkPause();
+    if (paused) { lastFrame = nowMs; return; }
     const dt = Math.min(0.1, Math.max(0, (nowMs - lastFrame) / 1000));
     lastFrame = nowMs;
     if (innerWidth !== view.w || innerHeight !== view.h) resize();
@@ -1042,9 +1077,9 @@
       mctx.fillStyle = `rgba(110,190,255,${0.18 + 0.25 * k})`;
       mctx.beginPath(); mctx.arc(x, y, rn.r / W * w, 0, Math.PI * 2); mctx.fill();
     }
-    for (const [id, , m, x, y] of S.lb) {
+    for (const [id, , , x, y, size] of S.lb) {
       if (id === S.meId) continue;
-      const [px, py] = map(x, y);
+      const m = size || 0, [px, py] = map(x, y);
       mctx.fillStyle = S.alive && m >= S.myMass * S.cfg.EAT_RATIO ? 'rgba(255,110,100,.9)' : 'rgba(210,225,240,.6)';
       mctx.beginPath(); mctx.arc(px, py, Math.max(2, Math.sqrt(m) * 0.25 * w / 150), 0, Math.PI * 2); mctx.fill();
     }

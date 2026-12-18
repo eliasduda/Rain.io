@@ -41,30 +41,22 @@
     RAIN_RATE: 30,          // new droplets per second at full shower intensity
     LOSS_BASE: 1.5,         // water lost per second (evaporation + wetting the glass)...
     LOSS_K: 0.004,          // ...plus this * mass^1.5 (big drops leak much faster)
-    LOSS_STILL: 0.35,       // share of that loss while standing still (rest scales with speed)
-    // Stick-slip running: a drop surges when it swallows water, then friction slows it to a crawl.
-    // heavy drops beat the glass's grip and keep sliding; small ones barely move between gulps
-    V_MIN_BASE: 6, V_MIN_K: 0.6,     // crawl speed  = 6 + 0.6*mass ...
-    CRAWL_CAP: 0.85,                 // ... but at most this × running speed
-    V_MAX_BASE: 90, V_MAX_K: 26,     // surge limit  = 90 + 26*sqrt(mass)
-    V_CAP: 560,
-    // stick-slip, measured from real footage: a drop breaks loose, runs for 0.3–2 s at almost
-    // constant speed, then stops within a few tenths of a second and rests until it touches water
-    RUN_PER_GAIN: 4,        // seconds of running per share of own mass swallowed...
-    RUN_MIN: 0.3,           // ...but at least this much for any pickup
-    RUN_MAX: 2.2,
-    RUN_SPEED: 0.75,        // running speed (× surge limit)
-    ACCEL: 14,              // how fast a drop breaks loose (1/s)
-    BRAKE: 7,               // how fast it sticks again (1/s)
+    // Speed: a drop runs at a steady pace that grows with its size; only a nearly dry drop slows down
+    V_BASE: 80, V_K: 11,    // steady speed = 80 + 11*sqrt(size): 140 at the start, ~300 at size 400...
+    V_CAP: 560,             // ...up to this
+    LOW_MASS: 20,           // below this size a drop starts to stick to the glass...
+    LOW_SPEED: 0.3,         // ...down to this × its speed just before it evaporates
+    ACCEL: 8,               // how fast a drop picks up speed (1/s)
+    BRAKE: 3,               // how fast it slows back down after a dash or a trail (1/s)
+    RUNNER_BRAKE: 7,        // runners stop quickly at the end of their run
     DASH_TIME: 0.7,         // Shift dash
     DASH_COOLDOWN: 4,
     DASH_COST: 0.07,        // share of your water spent instantly
-    DASH_SPEED: 1.3,        // × surge limit
+    DASH_SPEED: 2,          // × steady speed
     // the thin wet line a drop leaves behind: glass that is already wet barely holds a drop back
     TRAIL_CELL: 10,         // resolution of the wet-glass map (world units)
     TRAIL_LIFE: 20,         // seconds until a trail has dried up (matches the rivulet on screen)
-    TRAIL_BOOST: 0.6,       // running speed bonus in a fresh trail (+60 %)
-    TRAIL_GLIDE: 0.85,      // even a resting drop slides at this × surge limit in a fresh trail
+    TRAIL_BOOST: 0.7,       // speed bonus in a fresh trail (+70 %)
     TRAIL_SAVE: 0.5,        // water loss reduced by up to 50 % on wet glass
     TRAIL_CATCH: 1.2,       // a trail within this many cells of your centre speeds you up...
     TRAIL_HOLD: 4,          // ...and keeps doing so while it is within this many cells (or about your radius, if bigger)
@@ -84,17 +76,18 @@
     'Condensa', 'Deluge', 'Rainman', 'Puddles', 'Cloudy'];
 
   // ---------- Physics helpers ----------
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const radius = m => 4 * Math.sqrt(m);
   // droplet sizes: lots of tiny ones, fewer big ones, a few huge puddles – every drop size finds food
   const dewMass = c => 0.7 * Math.pow(c.PELLET_MAX / 0.7, Math.pow(Math.random(), c.PELLET_SKEW));
   const rainMass = c => 1.2 * Math.pow(c.PELLET_MAX / 1.2, Math.pow(Math.random(), c.PELLET_SKEW * 0.85));
   const angDiff = (a, b) => { let d = (a - b) % (2 * Math.PI); if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI; return d; };
-  const vMax = (m, c) => Math.min(c.V_CAP, c.V_MAX_BASE + c.V_MAX_K * Math.sqrt(m)); // surge limit
-  const vMin = (m, c) => Math.min(vMax(m, c) * c.RUN_SPEED * c.CRAWL_CAP, c.V_MIN_BASE + c.V_MIN_K * m); // crawl
-  const lossRate = (m, v, c) => (c.LOSS_BASE + c.LOSS_K * Math.pow(m, 1.5)) * (c.LOSS_STILL + (1 - c.LOSS_STILL) * v / 200);
+  const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  /** Steady running speed: grows with size, and only a nearly dry drop slows down. */
+  const vSteady = (m, c) => Math.min(c.V_CAP, c.V_BASE + c.V_K * Math.sqrt(m)) * (c.LOW_SPEED + (1 - c.LOW_SPEED) * smooth(c.MIN_MASS, c.LOW_MASS, m));
+  const lossRate = (m, c) => c.LOSS_BASE + c.LOSS_K * Math.pow(m, 1.5);
   const turnRate = (m, c) => c.TURN / (1 + m / 300);                      // big drops turn slower
-  const rand = (a, b) => a + Math.random() * (b - a);
-  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const wrap = (v, s) => { v %= s; return v < 0 ? v + s : v; };
   const wd = (d, s) => d - s * Math.round(d / s);                         // shortest wrapped delta
   const r1 = v => Math.round(v * 10) / 10;
@@ -216,9 +209,9 @@
       const c = this.cfg;
       return {
         id: this.nextPlayerId++, name: '', bot: false, npc: false, x, y, m, r: radius(m),
-        a: 0, steer: 0, alive: true, spawnT: this.t, prot: 0, peak: m,
+        a: 0, steer: 0, alive: true, spawnT: this.t, prot: 0, peak: m, drunk: 0,
         kills: 0, beadAcc: 0, beadDist: 0, think: 0, skill: 1, wander: 0,
-        v: vMax(m, c) * 0.6, run: 1, gain: 0, dashUntil: 0, dashReady: 0, dist: 0, ph: rand(0, 6.28),
+        v: vSteady(m, c) * 0.6, run: 0, dashUntil: 0, dashReady: 0, dist: 0, ph: rand(0, 6.28),
         lock: false, tws: 0, offT: 0
       };
     }
@@ -295,7 +288,7 @@
       p.r = radius(p.m);
       p.dashUntil = this.t + c.DASH_TIME;
       p.dashReady = this.t + c.DASH_COOLDOWN;
-      p.v = Math.max(p.v, vMax(p.m, c) * c.DASH_SPEED);
+      p.v = Math.max(p.v, vSteady(p.m, c) * c.DASH_SPEED);
       return true;
     }
 
@@ -467,15 +460,13 @@
         p.tws += ((p.lock ? Math.max(bw, 0.4) : 0) - p.tws) * (1 - Math.exp(-5 * dt));   // smooth, no flicker
         const tw = p.tws;
         p.trailW = p.lock ? tw : 0;
-        // stick-slip: swallowed water makes the drop surge, then it sticks to the glass again
-        const vmax = vMax(p.m, c), dashing = this.t < p.dashUntil;
-        if (p.gain > 0) { p.run = Math.min(c.RUN_MAX, p.run + Math.max(c.RUN_MIN, c.RUN_PER_GAIN * p.gain / p.m)); p.gain = 0; }
-        if (dashing) p.v = Math.max(p.v, vmax * c.DASH_SPEED * (1 + c.TRAIL_BOOST * 0.5 * tw));
+        // steady pace set by size; trails speed you up; runners run out and stop at the end of their line
+        const vs = vSteady(p.m, c), dashing = this.t < p.dashUntil;
+        if (dashing) p.v = Math.max(p.v, vs * c.DASH_SPEED * (1 + c.TRAIL_BOOST * 0.5 * tw));
         else {
-          const target = p.run > 0
-            ? vmax * c.RUN_SPEED * (0.8 + 0.2 * Math.min(1, p.run)) * (1 + c.TRAIL_BOOST * tw)
-            : Math.max(vMin(p.m, c), vmax * c.TRAIL_GLIDE * tw);
-          p.v += (target - p.v) * (1 - Math.exp(-(target > p.v ? c.ACCEL : p.lock ? 1.5 : c.BRAKE) * dt));
+          const target = p.npc ? (p.run > 0 ? vs : 0) : vs * (1 + c.TRAIL_BOOST * tw);
+          const rate = target > p.v ? c.ACCEL : p.npc ? c.RUNNER_BRAKE : c.BRAKE;
+          p.v += (target - p.v) * (1 - Math.exp(-rate * dt));
         }
         p.run = Math.max(0, p.run - dt);
         const v = p.v;
@@ -486,7 +477,7 @@
         if (v > 45) this.wetLine(p.x, p.y, mx, my, p.id);                  // barely moving drops leave no line
         p.x = wrap(p.x + mx, W);
         p.y = wrap(p.y + my, W);
-        const loss = lossRate(p.m, v, c) * (dashing ? c.DASH_DRAIN : 1) * (1 - c.TRAIL_SAVE * tw) * dt;
+        const loss = lossRate(p.m, c) * (dashing ? c.DASH_DRAIN : 1) * (1 - c.TRAIL_SAVE * tw) * dt;
         p.m -= loss;
         p.r = radius(Math.max(p.m, 0.1));
         p.beadAcc += loss * c.BEAD_SHARE;
@@ -509,7 +500,7 @@
           if (pel.owner === p.id && this.t < pel.ownerUntil) return;
           // every droplet you touch is yours: big ones give a lot, tiny ones a little
           const dx = wd(pel.x - p.x, W), dy = wd(pel.y - p.y, W), rr = p.r + pel.r * 0.9;
-          if (dx * dx + dy * dy < rr * rr) { p.m += pel.m; p.gain += pel.m; this.removePellet(pel, p.id); }
+          if (dx * dx + dy * dy < rr * rr) { p.m += pel.m; p.drunk += pel.m; this.removePellet(pel, p.id); }
         });
         p.r = radius(p.m);
       }
@@ -524,7 +515,7 @@
           if (!B.alive || this.t < B.prot || A.m < B.m * c.EAT_RATIO) continue;
           const dx = wd(B.x - A.x, W), dy = wd(B.y - A.y, W), lim = A.r - B.r * 0.35;
           if (dx * dx + dy * dy < lim * lim) {
-            A.m += B.m * c.EAT_GAIN; A.gain += B.m * c.EAT_GAIN; A.r = radius(A.m); if (!B.npc) A.kills++;
+            A.m += B.m * c.EAT_GAIN; A.drunk += B.m * c.EAT_GAIN; A.r = radius(A.m); if (!B.npc) A.kills++;
             this.kill(B, A);
           }
         }
@@ -532,7 +523,7 @@
 
       // --- evaporation / bookkeeping ---
       for (const p of [...this.players.values()]) {
-        if (p.npc && ((p.run <= 0 && p.v < vMin(p.m, c) * 1.3) || p.m < c.MIN_MASS)) {
+        if (p.npc && ((p.run <= 0 && p.v < 20) || p.m < c.MIN_MASS)) {
           if (this.removeDrop(p)) this.settle(p, p.m);                         // stays at the end of its trail
           continue;
         }
@@ -617,7 +608,7 @@
 
     leader() {
       let best = null;
-      for (const p of this.game.players.values()) if (!p.npc && (!best || p.m > best.m)) best = p;
+      for (const p of this.game.players.values()) if (!p.npc && (!best || p.drunk > best.drunk)) best = p;
       return best;
     }
 
@@ -633,7 +624,7 @@
           }
           for (const cl of this.clients) {
             if (cl.player === e.p) {
-              cl.send({ t: 'dead', by: e.killer ? e.killer.name : null, time: r1(e.survived), peak: Math.round(e.p.peak), kills: e.p.kills });
+              cl.send({ t: 'dead', by: e.killer ? e.killer.name : null, time: r1(e.survived), drunk: Math.round(e.p.drunk), peak: Math.round(e.p.peak), kills: e.p.kills });
               cl.player = null;
             }
           }
@@ -671,17 +662,19 @@
       }
       cl.known = vis;
       const dc = cl.player && cl.player.alive ? r1(Math.max(0, cl.player.dashReady - g.t)) : 0;
-      cl.send({ t: 's', st: r3(g.t), f: fc.id, me: cl.player ? cl.player.id : 0, dc, p: ps, a: adds, r: rems });
+      const w = cl.player && cl.player.alive ? Math.round(cl.player.drunk) : 0;
+      cl.send({ t: 's', st: r3(g.t), f: fc.id, me: cl.player ? cl.player.id : 0, dc, w, p: ps, a: adds, r: rems });
     }
 
     sendBoard() {
       const g = this.game;
-      const l = [...g.players.values()].filter(p => !p.npc).sort((a, b) => b.m - a.m).slice(0, 10)
-        .map(p => [p.id, Math.floor(g.t - p.spawnT), Math.round(p.m), Math.round(p.x), Math.round(p.y)]);
+      // [id, seconds alive, water consumed (the score), x, y, current size]
+      const l = [...g.players.values()].filter(p => !p.npc).sort((a, b) => b.drunk - a.drunk).slice(0, 10)
+        .map(p => [p.id, Math.floor(g.t - p.spawnT), Math.round(p.drunk), Math.round(p.x), Math.round(p.y), Math.round(p.m)]);
       const rains = g.rains.map(r => [r.id, Math.round(r.x), Math.round(r.y), Math.round(r.r), r1(r.start), r1(r.end)]);
       this.broadcast({ t: 'lb', l, rains, online: this.onlineCount(), n: g.realCount, st: r3(g.t) });
     }
   }
 
-  return { CFG, Game, Room, radius, vMin, vMax, lossRate, wrap, wd, rainIntensity };
+  return { CFG, Game, Room, radius, vSteady, lossRate, wrap, wd, rainIntensity };
 });

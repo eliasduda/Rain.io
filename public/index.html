@@ -106,6 +106,11 @@
   .deadStats div { background: rgba(0,0,0,.22); border-radius: 12px; padding: 10px; }
   .deadStats b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
   .deadStats span { font-size: 12px; color: var(--dim); }
+  .deadStats .main { grid-column: 1 / -1; }
+  .deadStats .main b { font-size: 34px; color: #9fdcff; }
+  #paused { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 40;
+    background: rgba(5,10,20,.45); font-size: 20px; font-weight: 600; color: var(--txt); cursor: pointer; }
+  #paused.on { display: flex; }
   #deadTitle { font-size: 30px; font-weight: 800; margin: 0; }
   #deadSub { color: var(--dim); margin-top: 4px; }
   .newbest { color: #ffd36b; font-weight: 700; margin-top: 6px; min-height: 20px; }
@@ -131,15 +136,15 @@
 
 <div id="hud">
   <div id="stats" class="panel">
-    <div id="timer">30<small>water</small></div>
+    <div id="timer">0<small>water drunk</small></div>
     <div id="water"><div id="waterFill"></div></div>
-    <div id="waterTxt">⏱ 0:00 alive</div>
+    <div id="waterTxt">size 30 · ⏱ 0:00</div>
     <div id="dash"><div id="dashFill"></div></div>
     <div id="dashTxt">⚡ Dash ready – Shift</div>
     <div id="slip">💨 Riding a trail – faster</div>
   </div>
   <button id="dashBtn" title="Dash">⚡</button>
-  <div id="board" class="panel"><h3>Most water</h3><ol id="lb"></ol><div class="online" id="onlineTxt"></div></div>
+  <div id="board" class="panel"><h3>Most water drunk</h3><ol id="lb"></ol><div class="online" id="onlineTxt"></div></div>
   <div id="feed"></div>
   <div id="banner" class="panel"></div>
   <canvas id="mini" class="panel"></canvas>
@@ -150,7 +155,7 @@
 <div id="menu" class="overlay">
   <div class="card panel">
     <h1><span>💧</span>Rain.io</h1>
-    <div class="tag">You are a raindrop running down an endless window.<br>Gather the most water. Absorb smaller drops. Don't dry out.</div>
+    <div class="tag">You are a raindrop running down an endless window.<br>Drink the most water. Absorb smaller drops. Don't dry out.</div>
     <input id="name" maxlength="16" placeholder="Your drop's name" autocomplete="off" spellcheck="false">
     <button id="play" class="big">Fall</button>
     <div id="phoneOpts"><span>Phone</span><button id="tiltBtn">📱 Tilt to steer</button><button id="vibeBtn">💧 Vibration</button></div>
@@ -159,11 +164,12 @@
     <div id="camFitRow" style="display:none"><span>Camera zoom</span><input id="camFit" type="range" min="0.4" max="1.8" step="0.05"></div>
     <div id="sceneNote"></div>
     <div class="help">
-      <b>Goal:</b> gather as much water as you can – the board ranks drops by water.<br>
+      <b>Goal:</b> drink as much water as you can – the board ranks drops by all the water they have drunk.<br>
+      <b>Size</b> is the water you still carry: bigger drops run faster and swallow smaller ones, but leak faster. Nearly dry drops slow to a crawl.<br>
       <b>Steer</b> with the mouse, or A / D, ← / →. On a phone: tilt it left and right.<br>
       <b>Dash</b> with right-click, Shift or Space – on a phone, tap the screen. A burst of speed that costs water, then a 4 s cooldown.<br>
-      <b>Water</b> makes you surge forward; without it you stick to the glass. You keep leaking – run dry and you evaporate.<br>
-      <b>Trails</b> – slip into the thin wet line another drop left and you glide faster on less water.<br>
+      <b>Leaking:</b> you lose a little water all the time – run dry and you evaporate.<br>
+      <b>Trails</b> – run along the thin wet line another drop left and you go faster on less water.<br>
       <b>Green</b> drops are smaller – absorb them. <b>Red</b> drops are bigger – flee.<br>
       <b>☔ Showers</b> drop fresh water somewhere on the glass. Follow the arrows!<br>
       <b>Sound:</b> 🔊 or M mutes everything, 🎵 or N just the music.
@@ -177,8 +183,9 @@
     <div id="deadTitle">You evaporated</div>
     <div id="deadSub"></div>
     <div class="deadStats">
-      <div><b id="dPeak">0</b><span>most water</span></div>
+      <div class="main"><b id="dDrunk">0</b><span>water drunk</span></div>
       <div><b id="dBest">0</b><span>your best</span></div>
+      <div><b id="dPeak">0</b><span>biggest size</span></div>
       <div><b id="dTime">0:00</b><span>survived</span></div>
       <div><b id="dKills">0</b><span>drops absorbed</span></div>
     </div>
@@ -187,6 +194,7 @@
   </div>
 </div>
 
+<div id="paused">⏸ Paused – click or tap to continue</div>
 <div id="err"></div>
 
 <script src="shared/sim.js"></script>
